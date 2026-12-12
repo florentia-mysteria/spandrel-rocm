@@ -2182,10 +2182,18 @@ _LDS_LIMIT = 64 * 1024
 
 class _Hip:
     def __init__(self):
-        bin_dir = self._find_bin_dir()
-        os.add_dll_directory(str(bin_dir))
-        self.hip = ctypes.WinDLL(str(next(bin_dir.glob("amdhip64*.dll"))))
-        self.rtc = ctypes.WinDLL(str(next(bin_dir.glob("hiprtc0*.dll"))))
+        root = self._find_sdk_root()
+        if sys.platform == "win32":
+            bin_dir = root / "bin"
+            os.add_dll_directory(str(bin_dir))
+            self.hip = ctypes.WinDLL(str(next(bin_dir.glob("amdhip64*.dll"))))
+            self.rtc = ctypes.WinDLL(str(next(bin_dir.glob("hiprtc0*.dll"))))
+        else:
+            # torch has already loaded this libamdhip64, so this is the same
+            # HIP runtime instance and its streams and pointers are valid here
+            lib_dir = root / "lib"
+            self.hip = ctypes.CDLL(str(next(lib_dir.glob("libamdhip64.so*"))))
+            self.rtc = ctypes.CDLL(str(next(lib_dir.glob("libhiprtc.so*"))))
         self.funcs: dict[tuple[int, str], ctypes.c_void_p] = {}
         # function handle -> the device whose context it was loaded in
         self.fn_device: dict[int | None, int] = {}
@@ -2193,10 +2201,10 @@ class _Hip:
         self.lock = threading.Lock()
 
     @staticmethod
-    def _find_bin_dir() -> Path:
+    def _find_sdk_root() -> Path:
         import _rocm_sdk_core  # type: ignore
 
-        return Path(_rocm_sdk_core.__file__).parent / "bin"
+        return Path(_rocm_sdk_core.__file__).parent
 
     @staticmethod
     def _check(err: int, what: str) -> None:
@@ -2364,17 +2372,24 @@ _hip_lock = threading.Lock()
 def _cache_dir() -> Path | None:
     """
     Where compiled kernels are kept between runs: SPANDREL_HIP_CACHE_DIR if set
-    (an empty value disables the cache), otherwise %LOCALAPPDATA%/spandrel/hip_cache.
+    (an empty value disables the cache), otherwise %LOCALAPPDATA%/spandrel/hip_cache
+    on Windows and $XDG_CACHE_HOME/spandrel/hip_cache (~/.cache) elsewhere.
     """
     custom = os.environ.get("SPANDREL_HIP_CACHE_DIR")
     if custom is not None:
         return Path(custom) if custom.strip() else None
-    local = os.environ.get("LOCALAPPDATA")
-    return Path(local) / "spandrel" / "hip_cache" if local else None
+    if sys.platform == "win32":
+        local = os.environ.get("LOCALAPPDATA")
+        return Path(local) / "spandrel" / "hip_cache" if local else None
+    cache = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    return Path(cache) / "spandrel" / "hip_cache"
 
 
 def hip_kernels_available() -> bool:
-    """Only for AMD's ROCm builds of PyTorch on Windows, where HIPRTC ships with torch."""
+    """
+    Only for AMD's ROCm builds of PyTorch (Windows and Linux), where HIPRTC ships
+    with torch in the _rocm_sdk_core package.
+    """
     if os.environ.get("SPANDREL_HIP_KERNELS", "").strip() == "0":
         return False
     if not _platform_ok():
@@ -2392,11 +2407,15 @@ def hip_kernels_available() -> bool:
 
 @functools.cache
 def _platform_ok() -> bool:
-    return (
-        sys.platform == "win32"
-        and bool(torch.version.hip)
-        and torch.cuda.is_available()
-    )
+    if sys.platform not in ("win32", "linux"):
+        return False
+    if not (torch.version.hip and torch.cuda.is_available()):
+        return False
+    try:
+        import _rocm_sdk_core  # type: ignore # noqa: F401
+    except ImportError:
+        return False
+    return True
 
 
 # The number of active TorchDispatchModes; PyTorch has no public API for it.
