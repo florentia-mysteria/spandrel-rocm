@@ -1,6 +1,7 @@
 # HAT from https://github.com/XPixelGroup/HAT/blob/main/hat/archs/hat_arch.py
 from __future__ import annotations
 
+import functools
 import math
 from typing import Literal
 
@@ -8,6 +9,7 @@ import torch
 import torch.nn as nn
 from einops import rearrange
 
+from spandrel.__helpers.rocm import trunk
 from spandrel.util import store_hyperparameters
 from spandrel.util.timm import to_2tuple, trunc_normal_
 
@@ -345,7 +347,8 @@ class HAB(nn.Module):
             shifted_x = torch.roll(
                 x, shifts=(-self.shift_size, -self.shift_size), dims=(1, 2)
             )
-            attn_mask = attn_mask
+            # built on first use: the ROCm kernels never need it
+            attn_mask = attn_mask() if callable(attn_mask) else attn_mask
         else:
             shifted_x = x
             attn_mask = None
@@ -719,14 +722,11 @@ class RHAG(nn.Module):
         )
 
     def forward(self, x, x_size, params):
-        return (
-            self.patch_embed(
-                self.conv(
-                    self.patch_unembed(self.residual_group(x, x_size, params), x_size)
-                )
-            )
-            + x
-        )
+        y = self.residual_group(x, x_size, params)
+        fast = trunk.residual_group_tail(self, y, x, x_size)
+        if fast is not None:
+            return fast
+        return self.patch_embed(self.conv(self.patch_unembed(y, x_size))) + x
 
 
 class PatchEmbed(nn.Module):
@@ -1110,7 +1110,12 @@ class HAT(nn.Module):
 
         # Calculate attention mask and relative position index in advance to speed up inference.
         # The original code is very time-consuming for large window size.
-        attn_mask = self.calculate_mask(x_size, dtype=x.dtype).to(x.device)
+        dtype, device = x.dtype, x.device
+
+        @functools.lru_cache(maxsize=1)
+        def attn_mask():
+            return self.calculate_mask(x_size, dtype=dtype).to(device)
+
         params = {
             "attn_mask": attn_mask,
             "rpi_sa": self.relative_position_index_SA,
@@ -1125,6 +1130,9 @@ class HAT(nn.Module):
         for layer in self.layers:
             x = layer(x, x_size, params)
 
+        fast = trunk.norm_as_image(self, x, *x_size)
+        if fast is not None:
+            return fast
         x = self.norm(x)  # b seq_len c
         x = self.patch_unembed(x, x_size)
 

@@ -19,6 +19,12 @@ from torch import nn
 
 from spandrel.__helpers.rocm import kernels
 from spandrel.__helpers.rocm.common import is_depthwise_3x3, register_cache, version_of
+from spandrel.__helpers.rocm.trunk import (  # noqa: F401 (used by DAT.py)
+    ln_params as _ln_params,
+    norm_as_image,
+    residual_group_tail,
+    tokens_as_image,
+)
 
 logger = logging.getLogger("spandrel.rocm")
 
@@ -556,7 +562,7 @@ def adaptive_spatial_attention(module: nn.Module, x, H, W, ln=None):  # noqa: N8
             x2 = x2[:, :H, :W, :].reshape(B, L, C // 2)
             attened_x = torch.cat([x1, x2], dim=2)
 
-        params = _aim_params(module, x.dtype)
+        params = _aim_params(module, module.qkv.weight.dtype)
         conv_x = kernels.dwconv_tokens(
             qkv_lin, 2 * C, C, H, W, params[0], params[1], gelu=True
         )
@@ -632,7 +638,7 @@ def adaptive_channel_attention(module: nn.Module, x, H, W, ln=None):  # noqa: N8
             attn = module.attn_drop(attn.softmax(dim=-1))
             attened_x = (attn @ v).permute(0, 3, 1, 2).reshape(B, N, C)
 
-        params = _aim_params(module, x.dtype)
+        params = _aim_params(module, module.qkv.weight.dtype)
         conv_x = kernels.dwconv_tokens(
             qkv_lin, 2 * C, C, H, W, params[0], params[1], gelu=True
         )
@@ -656,21 +662,6 @@ def adaptive_channel_attention(module: nn.Module, x, H, W, ln=None):  # noqa: N8
 # --- DAT block -------------------------------------------------------------------
 
 _ln_failed = False
-
-
-def _ln_params(norm: nn.LayerNorm) -> tuple[torch.Tensor, torch.Tensor]:
-    key = tuple((t.data_ptr(), version_of(t)) for t in (norm.weight, norm.bias))
-    cached = norm.__dict__.get("_spandrel_ln_params")
-    if cached is None or cached[0] != key:
-        cached = (
-            key,
-            (
-                norm.weight.detach().float().contiguous(),
-                norm.bias.detach().float().contiguous(),
-            ),
-        )
-        norm.__dict__["_spandrel_ln_params"] = cached
-    return cached[1]
 
 
 def _block_usable(module: nn.Module, x: torch.Tensor) -> bool:
@@ -741,7 +732,7 @@ def dat_block(module: nn.Module, x, x_size):
         # norm1 inside the qkv GEMM (kernels.ln_linear) when the attention takes
         # the fast path; it returns None (nothing computed) otherwise
         fast_attn = _ATTN_WITH_LN.get(type(attn).__name__)
-        if fast_attn is not None and wd == x.dtype and kernels.can_ln_linear(x, attn.qkv):
+        if fast_attn is not None and kernels.can_ln_linear(x, attn.qkv):
             a = fast_attn(attn, x, H, W, ln=(g1, b1, module.norm1.eps))
         if a is None:
             _, n1 = kernels.layer_norm(
@@ -752,7 +743,7 @@ def dat_block(module: nn.Module, x, x_size):
         ffn = module.ffn
         fused = _fused_ffn and _sgfn_fusable(ffn)
         h = None
-        if fused and wd == x.dtype and kernels.can_ln_linear(x, ffn.fc1):
+        if fused and kernels.can_ln_linear(x, ffn.fc1):
             # residual add + norm2 inside the fc1 GEMM
             try:
                 s, h = kernels.ln_linear(x, ffn.fc1, g2, b2, module.norm2.eps, residual=a)
@@ -787,6 +778,9 @@ def dat_block(module: nn.Module, x, x_size):
                     gelu_in=True,
                     out_ld=_k_width(h.shape[-1] // 2),
                 )
+                out = kernels.linear_add(ffn.fc2, g, s)
+                if out is not None:
+                    return out
                 return s + kernels.padded_linear(ffn.fc2, g, pad_out=True)
             return s + ffn.fc2(ffn.sg(ffn.act(h), H, W))
         return s + module.drop_path(module.ffn(n2, H, W))
@@ -801,139 +795,3 @@ _ATTN_WITH_LN = {
     "Adaptive_Spatial_Attention": adaptive_spatial_attention,
     "Adaptive_Channel_Attention": adaptive_channel_attention,
 }
-
-
-# --- residual group tail and the body's image ------------------------------------
-
-_layout_failed = False
-
-
-def _conv_input_dtype(conv: nn.Module) -> torch.dtype:
-    """The dtype conv computes in: FP32 for fp32_last_group's FP32Conv2d."""
-    w = conv.weight.dtype
-    if type(conv).__name__ == "FP32Conv2d" and w == torch.float16:
-        return torch.float32
-    return w
-
-
-def _layout_usable(module: nn.Module, x: torch.Tensor) -> bool:
-    return (
-        not _layout_failed
-        and not module.training
-        and x.is_cuda
-        and not x.requires_grad
-        and kernels.hip_kernels_available()
-    )
-
-
-# fp32_last_group's FP32 convolutions in FP16 with scaled values (see below);
-# SPANDREL_DAT_FP32_CONV=1 keeps them in FP32
-_scaled_fp32_conv = os.environ.get("SPANDREL_DAT_FP32_CONV", "").strip() != "1"
-# A power of two, so the scaling itself is exact. The trunk reaches ~1e5 and the
-# last group's conv ~7e5 (trained HAT-L) where FP16 ends at 65504; / 32 keeps
-# both below it.
-_CONV_SCALE = 32.0
-
-
-def _scaled_fp16_conv(conv: nn.Module, x, res, H, W):  # noqa: N803
-    """
-    res + conv(x) for an FP32Conv2d (fp32_last_group) with FP16 weights, computed
-    in FP16 as s * conv2(x / s), conv2 being conv with its bias divided by s. The
-    transposing kernel scales the tokens and casts them to FP16, the transposing
-    add takes the sum with res in FP32. About half the time of the FP32
-    convolution; the values differ from FP32 only by FP16 rounding of the
-    convolution's input and output. Returns float32 rows, or None.
-    """
-    if conv.weight.dtype != torch.float16 or x.dtype not in (torch.float16, torch.float32):
-        return None
-    s = _CONV_SCALE
-    img = kernels.tokens_to_image(x.contiguous(), H, W, torch.float16, scale=1.0 / s)
-    if img is None:
-        return None
-    key = None if conv.bias is None else (conv.bias.data_ptr(), version_of(conv.bias))
-    cached = conv.__dict__.get("_spandrel_scaled_bias")
-    if cached is None or cached[0] != key:
-        b = None if conv.bias is None else (conv.bias.detach().float() / s).half()
-        cached = (key, b)
-        conv.__dict__["_spandrel_scaled_bias"] = cached
-    y = F.conv2d(img, conv.weight, cached[1], conv.stride, conv.padding, conv.dilation, conv.groups)
-    return kernels.image_add_tokens(
-        res.contiguous(), y.contiguous(), scale=s, out_dtype=torch.float32
-    )
-
-
-def residual_group_tail(module: nn.Module, x, res, x_size):
-    """
-    ResidualGroup's res + conv(x) with x as a (B, C, H, W) image, or None. The
-    token rows are transposed (and cast to the conv's dtype) by a tiled HIP
-    kernel instead of PyTorch's strided copy, and the result goes back to rows
-    with the residual add in the same pass.
-    """
-    global _layout_failed
-    conv = module.conv
-    if not isinstance(conv, nn.Conv2d) or not _layout_usable(module, x):
-        return None
-    H, W = x_size  # noqa: N806
-    try:
-        if _scaled_fp32_conv and _conv_input_dtype(conv) != conv.weight.dtype:
-            out = _scaled_fp16_conv(conv, x, res, H, W)
-            if out is not None:
-                return out
-        img = kernels.tokens_to_image(x.contiguous(), H, W, _conv_input_dtype(conv))
-        if img is None:
-            return None
-        y = conv(img)
-        out = kernels.image_add_tokens(res.contiguous(), y.contiguous())
-        if out is None:
-            out = res + y.flatten(2).transpose(1, 2)
-        return out
-    except Exception as e:  # noqa: BLE001
-        _layout_failed = True
-        logger.warning("HIP layout kernels failed, falling back: %s", e)
-        return None
-
-
-def norm_as_image(module: nn.Module, x, H, W):  # noqa: N803
-    """
-    The model's final norm and rearrange(x, "b (h w) c -> b c h w") in one pass,
-    or None. With fp32_last_group (FP16 weights over the FP32 trunk) the norm
-    reads float32 and the image is fp16, like FP32LayerNorm's output.
-    """
-    global _layout_failed
-    norm = module.norm
-    if (
-        not _layout_usable(module, x)
-        or not isinstance(norm, nn.LayerNorm)
-        or not norm.elementwise_affine
-        or norm.bias is None
-        or tuple(norm.normalized_shape) != (x.shape[-1],)
-        or x.shape[-1] > 256
-        or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)
-    ):
-        return None
-    wd = norm.weight.dtype
-    mixed = x.dtype == torch.float32 and wd == torch.float16
-    if wd != x.dtype and not mixed:
-        return None
-    try:
-        g, b = _ln_params(norm)
-        return kernels.layer_norm_with_image(
-            x.contiguous(), g, b, norm.eps, H, W, image_fp16=mixed, tokens_out=False
-        )[1]
-    except Exception as e:  # noqa: BLE001
-        _layout_failed = True
-        logger.warning("HIP layout kernels failed, falling back: %s", e)
-        return None
-
-
-def tokens_as_image(module: nn.Module, x, H, W):  # noqa: N803
-    """rearrange(x, "b (h w) c -> b c h w") as a contiguous image, or None."""
-    global _layout_failed
-    if not _layout_usable(module, x):
-        return None
-    try:
-        return kernels.tokens_to_image(x.contiguous(), H, W)
-    except Exception as e:  # noqa: BLE001
-        _layout_failed = True
-        logger.warning("HIP layout kernels failed, falling back: %s", e)
-        return None

@@ -19,6 +19,9 @@ range limit (they follow a LayerNorm; up to ~3e3 seen in HAT-L, fp16 max is
 65504). The residual stream itself is not touched: it exceeds the fp16 range.
 Set SPANDREL_BF16_CONV_FP16=0 to keep these convs in bf16.
 
+On RDNA4 the LayerNorms also run inside the linear layers that follow them, see
+_hab_fused.
+
 Returns None when it cannot be used, and HAT.py runs its original code.
 """
 
@@ -33,6 +36,7 @@ from torch import nn
 
 from spandrel.__helpers.rocm import kernels
 from spandrel.__helpers.rocm.common import register_cache, version_of
+from spandrel.__helpers.rocm.trunk import ln_params as _ln_params
 
 logger = logging.getLogger("spandrel.rocm")
 
@@ -46,18 +50,6 @@ def _cached(module: nn.Module, name: str, tensors: list[torch.Tensor], build):  
         cached = (key, build())
         module.__dict__[name] = cached
     return cached[1]
-
-
-def _ln_params(norm: nn.LayerNorm) -> tuple[torch.Tensor, torch.Tensor]:
-    return _cached(
-        norm,
-        "_spandrel_ln",
-        [norm.weight, norm.bias],
-        lambda: (
-            norm.weight.detach().float().contiguous(),
-            norm.bias.detach().float().contiguous(),
-        ),
-    )
 
 
 def _bias_t(attn: nn.Module, rpi: torch.Tensor) -> torch.Tensor:
@@ -128,6 +120,44 @@ def _cab_fp16_forward(cab: nn.Module, img: torch.Tensor):  # noqa: ANN202
     return conv, y.view(y.shape[0], -1)
 
 
+def _cab_fused(cab: nn.Module, img: torch.Tensor):  # noqa: ANN202
+    """
+    CAB for kernels.ln_linear(conv=...): its second conv's fp16 output without the
+    bias, that bias, and the channel attention (B, C); both float32. The first
+    conv's bias goes into the GELU pass; the channel attention is one kernel.
+    """
+    att = cab[3].attention
+
+    def build():  # noqa: ANN202
+        zero = lambda conv: torch.zeros(  # noqa: E731
+            conv.out_channels, device=img.device, dtype=torch.float32
+        )
+        bias = lambda conv: (  # noqa: E731
+            zero(conv) if conv.bias is None else conv.bias.detach().float().contiguous()
+        )
+        w1 = att[1].weight.detach().float().flatten(1).contiguous()
+        b2 = bias(cab[2])
+        return (
+            cab[0].weight.detach().half().contiguous(),
+            bias(cab[0]),
+            cab[2].weight.detach().half().contiguous(),
+            b2,
+            w1,
+            bias(att[1]) + w1 @ b2,  # the average of the biasless output + b2
+            att[3].weight.detach().float().flatten(1).contiguous(),
+            bias(att[3]),
+        )
+
+    convs = (cab[0], cab[2], att[1], att[3])
+    tensors = [t for m in convs for t in (m.weight, m.bias) if t is not None]
+    wc0, bc0, wc2, bc2, w1, b1, w2, b2 = _cached(cab, "_spandrel_cab", tensors, build)
+    y = F.conv2d(img, wc0, None, padding=1).contiguous()
+    kernels.cab_bias_gelu(y, bc0)
+    conv = F.conv2d(y, wc2, None, padding=1)
+    m = conv.mean((2, 3), dtype=torch.float32)
+    return conv, bc2, kernels.cab_attention(m, w1, b1, w2, b2)
+
+
 def _cab_attention_ok(cab: nn.Module) -> bool:
     att = cab[3].attention
     return (
@@ -177,6 +207,73 @@ def _supported(block: nn.Module, c: int) -> bool:
         return False
 
 
+def _mlp_fusable(mlp: nn.Module) -> bool:
+    """Whether mlp is fc2(GELU(fc1(x))), with both parts plain linear layers."""
+    act = getattr(mlp, "act", None)
+    return (
+        type(getattr(mlp, "fc1", None)) is nn.Linear
+        and type(getattr(mlp, "fc2", None)) is nn.Linear
+        and isinstance(act, nn.GELU)
+        and act.approximate == "none"
+    )
+
+
+def _fc2_add(mlp: nn.Module, h: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+    """s + fc2(h), h with its rows zero padded (ln_linear with pad_out)."""
+    out = kernels.linear_add(mlp.fc2, h, s)
+    return s + kernels.padded_linear(mlp.fc2, h) if out is None else out
+
+
+def _hab_fused(module: nn.Module, x, h: int, w: int, rpi_sa):  # noqa: ANN001
+    """
+    HAB on RDNA4: norm1, the CAB input image and the qkv GEMM are one kernel, and
+    so are the sum of the residuals (with CAB's channel attention), norm2, fc1 and
+    GELU (kernels.ln_linear); neither norm's output nor fc1's is written as an
+    intermediate. x may be the FP32 trunk of an FP16 model. Returns None if the
+    attention kernel cannot run.
+    """
+    attn, mlp = module.attn, module.mlp
+    b, n, c = x.shape
+    g1, b1 = _ln_params(module.norm1)
+    img, qkv = kernels.ln_linear(
+        x, attn.qkv, g1, b1, module.norm1.eps, image=(h, w)
+    )
+    qkv = qkv.view(b, n, 3, c).permute(2, 0, 1, 3)
+    ws, shift = module.window_size, module.shift_size
+    if not kernels.can_window_attention(qkv, h, w, ws, ws, attn.num_heads):
+        return None
+    conv, cb, ca = _cab_fused(module.conv_block.cab, img)
+    del img
+    a = kernels.window_attention(
+        qkv,
+        h,
+        w,
+        ws,
+        ws,
+        attn.num_heads,
+        float(attn.scale),
+        _bias_t(attn, rpi_sa),
+        _shift_labels(h, w, ws, shift, x.device) if shift > 0 else None,
+        shift=(shift, shift),
+    )
+    del qkv
+    a = kernels.padded_linear(attn.proj, a.view(b, n, c), pad_out=True)
+    g2, b2 = _ln_params(module.norm2)
+    s, y = kernels.ln_linear(
+        x,
+        mlp.fc1,
+        g2,
+        b2,
+        module.norm2.eps,
+        residual=a,
+        conv=(conv, cb, ca, float(module.conv_scale)),
+        gelu=True,
+        pad_out=True,
+    )
+    del a, conv
+    return _fc2_add(mlp, y, s)
+
+
 def hab_forward(module: nn.Module, x, x_size, rpi_sa):  # noqa: ANN001
     """HAB.forward, or None if this path cannot be used."""
     global _failed
@@ -184,9 +281,9 @@ def hab_forward(module: nn.Module, x, x_size, rpi_sa):  # noqa: ANN001
     if _failed or module.training or not kernels.hip_kernels_available():
         return None
     x = x.contiguous()  # the first block of a group gets a transposed view
-    # FP16 models keep the last group's trunk in FP32 (fp32_last_group): that
-    # group's blocks take the plain path, which promotes the sums
-    if not kernels.can_layer_norm(x) or module.norm1.weight.dtype != x.dtype:
+    # FP16 models keep the last group's trunk in FP32 (fp32_last_group)
+    mixed = module.norm1.weight.dtype != x.dtype
+    if not kernels.can_layer_norm(x):
         return None
     h, w = x_size
     b, n, c = x.shape
@@ -207,6 +304,22 @@ def hab_forward(module: nn.Module, x, x_size, rpi_sa):  # noqa: ANN001
     if not supported or n != h * w or h % ws or w % ws:
         return None
     attn = module.attn
+    if (
+        _cab_fp16
+        and module.__dict__.get("_spandrel_cab_fp16_ok", False)
+        and n % 64 == 0
+        and _mlp_fusable(module.mlp)
+        and kernels.can_ln_linear(x, attn.qkv)
+        and kernels.can_ln_linear(x, module.mlp.fc1)
+    ):
+        try:
+            out = _hab_fused(module, x, h, w, rpi_sa)
+            if out is not None:
+                return out
+        except Exception as e:  # noqa: BLE001
+            kernels.ln_linear_failed(e)
+    if mixed:  # the plain path promotes the sums
+        return None
     try:
         g1, b1 = _ln_params(module.norm1)
         # tokens for the attention, and the same values as an image for CAB
@@ -292,7 +405,6 @@ def ocab_forward(module: nn.Module, x, x_size, rpi):  # noqa: ANN001
         n != h * w
         or not kernels.can_layer_norm(x)
         or c > 256
-        or module.norm1.weight.dtype != x.dtype  # FP32 trunk of an FP16 model
     ):
         return None
     if not all(
@@ -303,10 +415,22 @@ def ocab_forward(module: nn.Module, x, x_size, rpi):  # noqa: ANN001
         for norm in (module.norm1, module.norm2)
     ):
         return None
+    fused = (
+        _mlp_fusable(module.mlp)
+        and kernels.can_ln_linear(x, module.qkv)
+        and kernels.can_ln_linear(x, module.mlp.fc1)
+    )
+    # the FP32 trunk of an FP16 model needs the fused kernels
+    if not fused and module.norm1.weight.dtype != x.dtype:
+        return None
     try:
         g1, b1 = _ln_params(module.norm1)
-        _, n1 = kernels.layer_norm(x, g1, b1, module.norm1.eps)
-        qkv = module.qkv(n1).view(b, n, 3, c).permute(2, 0, 1, 3)
+        if fused:
+            _, qkv = kernels.ln_linear(x, module.qkv, g1, b1, module.norm1.eps)
+        else:
+            _, n1 = kernels.layer_norm(x, g1, b1, module.norm1.eps)
+            qkv = module.qkv(n1)
+        qkv = qkv.view(b, n, 3, c).permute(2, 0, 1, 3)
         ws, ows = module.window_size, module.overlap_win_size
         if not kernels.can_ocab_attention(qkv, h, w, ws, ows, module.num_heads):
             return None
@@ -321,6 +445,19 @@ def ocab_forward(module: nn.Module, x, x_size, rpi):  # noqa: ANN001
             _ocab_bias_t(module, rpi),
         )
         g2, b2 = _ln_params(module.norm2)
+        if fused:
+            a = kernels.padded_linear(module.proj, out.view(b, n, c), pad_out=True)
+            s, y = kernels.ln_linear(
+                x,
+                module.mlp.fc1,
+                g2,
+                b2,
+                module.norm2.eps,
+                residual=a,
+                gelu=True,
+                pad_out=True,
+            )
+            return _fc2_add(module.mlp, y, s)
         # the original adds proj + shortcut; addition is commutative
         s, n2 = kernels.layer_norm(
             x, g2, b2, module.norm2.eps, residual=module.proj(out.view(b, n, c))
