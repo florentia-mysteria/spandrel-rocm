@@ -1257,7 +1257,7 @@ __device__ void ln_nchw(const T* __restrict__ x, T* __restrict__ out, TI* __rest
             if (c < C) {
                 // rounded here, so both stores below convert an exact value
                 const float r = round_t((v[k] - mean) * rstd * gamma[c] + beta[c], x);
-                store_val(out, row + c, r);
+                if (out) store_val(out, row + c, r);
                 tile[c * 33 + j] = r;
             }
         }
@@ -1277,6 +1277,8 @@ LNI_SIG(float, f32)
 LNI_SIG(_Float16, f16)
 LNI_SIG(bf16_t, bf16)
 extern "C" __global__ void ln_nchw_bf16_i16(const bf16_t* x, bf16_t* out, _Float16* img, const float* gamma, const float* beta, int C, long long L, long long tokens, float eps) { ln_nchw<bf16_t, _Float16>(x, out, img, gamma, beta, C, L, tokens, eps); }
+// FP32 trunk of an FP16 model (fp32_last_group's final norm): fp16 image
+extern "C" __global__ void ln_nchw_f32_i16(const float* x, float* out, _Float16* img, const float* gamma, const float* beta, int C, long long L, long long tokens, float eps) { ln_nchw<float, _Float16>(x, out, img, gamma, beta, C, L, tokens, eps); }
 
 // DAT's Adaptive Interaction gating, in one pass over (B, N, C):
 //   out = a * sigmoid(tok[b, n]) + b * sigmoid(ch[b, c])   (a_uses_tok = 1)
@@ -2055,9 +2057,10 @@ __device__ __forceinline__ void store_val(bf16_t* p, long long i, float v) {
     p[i] = v != v ? (bf16_t)0x7FC0 : (bf16_t)(u >> 16);
 }
 
-// (B, L, C) tokens -> (B, C, L) image, cast to TO. Block 32x8, grid (C/32, L/32, B).
+// (B, L, C) tokens -> (B, C, L) image times scale, cast to TO. Block 32x8, grid
+// (C/32, L/32, B).
 template <typename TI, typename TO>
-__device__ void tok2img(const TI* __restrict__ x, TO* __restrict__ y, int C, long long L) {
+__device__ void tok2img(const TI* __restrict__ x, TO* __restrict__ y, int C, long long L, float scale) {
     __shared__ float tile[32][33];
     const int c0 = blockIdx.x * 32, tx = threadIdx.x, ty = threadIdx.y;
     const long long l0 = (long long)blockIdx.y * 32;
@@ -2066,7 +2069,7 @@ __device__ void tok2img(const TI* __restrict__ x, TO* __restrict__ y, int C, lon
     for (int k = 0; k < 32; k += 8) {
         const long long l = l0 + ty + k;
         const int c = c0 + tx;
-        tile[ty + k][tx] = (l < L && c < C) ? load_val(x, (b * L + l) * C + c) : 0.0f;
+        tile[ty + k][tx] = (l < L && c < C) ? load_val(x, (b * L + l) * C + c) * scale : 0.0f;
     }
     __syncthreads();
     #pragma unroll
@@ -2077,10 +2080,10 @@ __device__ void tok2img(const TI* __restrict__ x, TO* __restrict__ y, int C, lon
     }
 }
 
-// out (B, L, C) = res (B, L, C) + img (B, C, L), the sum in float rounded to TO.
+// out (B, L, C) = res (B, L, C) + scale * img (B, C, L), the sum in float rounded to TO.
 template <typename TR, typename TI, typename TO>
 __device__ void img2tok_add(const TR* __restrict__ res, const TI* __restrict__ img,
-                            TO* __restrict__ out, int C, long long L) {
+                            TO* __restrict__ out, int C, long long L, float scale) {
     __shared__ float tile[32][33];
     const int c0 = blockIdx.x * 32, tx = threadIdx.x, ty = threadIdx.y;
     const long long l0 = (long long)blockIdx.y * 32;
@@ -2089,7 +2092,7 @@ __device__ void img2tok_add(const TR* __restrict__ res, const TI* __restrict__ i
     for (int k = 0; k < 32; k += 8) {
         const int c = c0 + ty + k;
         const long long l = l0 + tx;
-        tile[ty + k][tx] = (c < C && l < L) ? load_val(img, (b * C + c) * L + l) : 0.0f;
+        tile[ty + k][tx] = (c < C && l < L) ? load_val(img, (b * C + c) * L + l) * scale : 0.0f;
     }
     __syncthreads();
     #pragma unroll
@@ -2103,20 +2106,226 @@ __device__ void img2tok_add(const TR* __restrict__ res, const TI* __restrict__ i
     }
 }
 
-#define T2I(NI, TI, NO, TO) extern "C" __global__ void __launch_bounds__(256) tok2img_##NI##_##NO(const TI* x, TO* y, int C, long long L) { tok2img<TI, TO>(x, y, C, L); }
-#define I2T(NR, TR, NI, TI, NO, TO) extern "C" __global__ void __launch_bounds__(256) img2tok_add_##NR##_##NI##_##NO(const TR* r, const TI* x, TO* y, int C, long long L) { img2tok_add<TR, TI, TO>(r, x, y, C, L); }
+#define T2I(NI, TI, NO, TO) extern "C" __global__ void __launch_bounds__(256) tok2img_##NI##_##NO(const TI* x, TO* y, int C, long long L, float scale) { tok2img<TI, TO>(x, y, C, L, scale); }
+#define I2T(NR, TR, NI, TI, NO, TO) extern "C" __global__ void __launch_bounds__(256) img2tok_add_##NR##_##NI##_##NO(const TR* r, const TI* x, TO* y, int C, long long L, float scale) { img2tok_add<TR, TI, TO>(r, x, y, C, L, scale); }
 T2I(f32, float, f32, float) T2I(f16, _Float16, f16, _Float16) T2I(bf16, bf16_t, bf16, bf16_t) T2I(f16, _Float16, f32, float)
+T2I(f32, float, f16, _Float16)
 I2T(f32, float, f32, float, f32, float) I2T(f16, _Float16, f16, _Float16, f16, _Float16)
 I2T(bf16, bf16_t, bf16, bf16_t, bf16, bf16_t) I2T(f16, _Float16, f32, float, f32, float)
+I2T(f16, _Float16, f16, _Float16, f32, float) I2T(f32, float, f16, _Float16, f32, float)
 """
 
-_LAYOUT_T2I = [("f32", "f32"), ("f16", "f16"), ("bf16", "bf16"), ("f16", "f32")]
+_LAYOUT_T2I = [
+    ("f32", "f32"),
+    ("f16", "f16"),
+    ("bf16", "bf16"),
+    ("f16", "f32"),
+    ("f32", "f16"),
+]
 _LAYOUT_I2T = [
     ("f32", "f32", "f32"),
     ("f16", "f16", "f16"),
     ("bf16", "bf16", "bf16"),
     ("f16", "f32", "f32"),
+    ("f16", "f16", "f32"),
+    ("f32", "f16", "f32"),
 ]
+
+_LNG_SRC = r"""
+// Linear layer on RDNA4 matrix cores (gfx12 WMMA, wave32), optionally with the
+// LayerNorm (and residual add) that feeds it: Y = LN(x [+ a]) W^T + b.
+//
+// K <= KS * 16 (192): one wave owns 16 rows and keeps all of K of them in
+// registers, so the LayerNorm of a row needs no extra pass over memory, then
+// walks all N in tiles of 16. Computed as Y^T = W X^T: the WMMA D layout (lane =
+// column = token row, 8 consecutive outputs) gives contiguous stores along Y's
+// rows, and both operands are 16-byte loads along K. W is [Np][KS * 16], zero
+// padded; all 8 waves of a block read the same W tile (L0 hits).
+//
+// gfx12 wave32 layouts: A lane l -> row l%16, k = 8*(l/16)+i; B lane l -> col
+// l%16, k = 8*(l/16)+i; D lane l -> col l%16, row 8*(l/16)+i.
+
+typedef unsigned short u16;
+typedef unsigned int u32;
+typedef short v8s __attribute__((ext_vector_type(8)));
+typedef _Float16 v8h __attribute__((ext_vector_type(8)));
+typedef float v8f __attribute__((ext_vector_type(8)));
+typedef unsigned int v2u __attribute__((ext_vector_type(2)));
+
+__device__ __forceinline__ u16 f2bf(float v) {
+    unsigned int u = __float_as_uint(v);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return (u16)(u >> 16);
+}
+__device__ __forceinline__ u16 f2h(float v) {
+    _Float16 h = (_Float16)v;
+    return *(u16*)&h;
+}
+__device__ __forceinline__ float bf2f(u16 v) { return __uint_as_float(((unsigned int)v) << 16); }
+__device__ __forceinline__ float h2f(u16 v) { return (float)*(_Float16*)&v; }
+template <bool BF16> __device__ __forceinline__ float ldv(u16 v) { return BF16 ? bf2f(v) : h2f(v); }
+template <bool BF16> __device__ __forceinline__ u16 stv(float v) { return BF16 ? f2bf(v) : f2h(v); }
+
+template <bool BF16>
+__device__ __forceinline__ v8f mma(v8s a, v8s b, v8f c) {
+    if constexpr (BF16) {
+        return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
+    } else {
+        return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
+            __builtin_bit_cast(v8h, a), __builtin_bit_cast(v8h, b), c);
+    }
+}
+
+// Block: 128 token rows, 256 threads = 8 waves.
+// 1. The rows are staged in LDS with coalesced 8-byte loads (x [+ a]; the sum
+//    is written out on the way). LN: x rows are C wide, C % 4 == 0; !LN: x rows
+//    are ldx wide (ldx % 4 == 0) and already zero past C.
+// 2. LN: each wave normalizes 16 rows in place (lane = row, 96 values each,
+//    stats via one shuffle), columns past C set to zero.
+// 3. Each wave keeps the W fragments of NT output tiles of 16 in registers and
+//    walks the 8 row tiles of the block reading X from LDS; the waves split N, so
+//    W is read once per block. N % 4 == 0, ldy % 4 == 0 (8-byte stores).
+template <bool BF16, int KS, bool LN, bool RES, int NT, int ROWS>
+__device__ void lng(const u16* __restrict__ x, int ldx, const u16* __restrict__ a, int lda,
+                    u16* __restrict__ sum_out, const float* __restrict__ gamma,
+                    const float* __restrict__ beta, int C, float eps,
+                    const u16* __restrict__ Wt, const u16* __restrict__ bias,
+                    u16* __restrict__ Y, int ldy, long long M, int N) {
+    constexpr int KP = KS * 16;
+    constexpr int LS = KP + 8;  // LDS row stride (16-byte aligned, staggers banks)
+    __shared__ u16 tile[ROWS * LS];
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int col = lane & 15, half = lane >> 4;
+    const long long b0 = (long long)blockIdx.x * ROWS;
+    const int rows = (int)((M - b0) < ROWS ? (M - b0) : ROWS);
+
+    // 1. stage
+    const int q4 = (LN ? C : ldx) / 4;
+    for (int idx = threadIdx.x; idx < rows * q4; idx += 256) {
+        const int r = idx / q4, k = (idx - r * q4) * 4;
+        const long long gm = b0 + r;
+        v2u xv = *(const v2u*)(x + gm * ldx + k);
+        if constexpr (RES) {
+            const v2u av = *(const v2u*)(a + gm * lda + k);
+            const u16 xs[4] = {(u16)xv.x, (u16)(xv.x >> 16), (u16)xv.y, (u16)(xv.y >> 16)};
+            const u16 as[4] = {(u16)av.x, (u16)(av.x >> 16), (u16)av.y, (u16)(av.y >> 16)};
+            u16 rs[4];
+            #pragma unroll
+            for (int j = 0; j < 4; j++) rs[j] = stv<BF16>(ldv<BF16>(xs[j]) + ldv<BF16>(as[j]));
+            xv.x = (u32)rs[0] | ((u32)rs[1] << 16);
+            xv.y = (u32)rs[2] | ((u32)rs[3] << 16);
+            *(v2u*)(sum_out + gm * C + k) = xv;
+        }
+        *(v2u*)(tile + r * LS + k) = xv;
+    }
+    // zero the K padding (and whole rows past M) so stale LDS never reaches WMMA
+    const int c0 = (LN ? C : ldx);
+    for (int idx = threadIdx.x; idx < ROWS * (KP / 4); idx += 256) {
+        const int r = idx / (KP / 4), k = (idx - r * (KP / 4)) * 4;
+        if (k >= c0 || r >= rows) *(v2u*)(tile + r * LS + k) = (v2u){0u, 0u};
+    }
+    __syncthreads();
+
+    // 2. LayerNorm in place
+    if constexpr (LN) {
+        // ROWS / 16 waves normalize 16 rows each (several rounds if ROWS > 128)
+        for (int lr0 = wave * 16; lr0 < ROWS; lr0 += 128) {
+        const int lr = lr0 + col;
+        if (lr < rows) {
+            float v[KS][8];
+            float s = 0.0f;
+            #pragma unroll
+            for (int t = 0; t < KS; t++) {
+                const v8s raw = *(const v8s*)(tile + lr * LS + t * 16 + 8 * half);
+                #pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    const float f = ldv<BF16>((u16)raw[i]);  // zero past C
+                    v[t][i] = f;
+                    s += f;
+                }
+            }
+            s += __shfl_xor(s, 16, 32);
+            const float mean = s / C;
+            float q = 0.0f;
+            #pragma unroll
+            for (int t = 0; t < KS; t++)
+                #pragma unroll
+                for (int i = 0; i < 8; i++)
+                    if (t * 16 + 8 * half + i < C) { const float d = v[t][i] - mean; q += d * d; }
+            q += __shfl_xor(q, 16, 32);
+            const float rstd = rsqrtf(q / C + eps);
+            #pragma unroll
+            for (int t = 0; t < KS; t++) {
+                v8s o;
+                #pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    const int k = t * 16 + 8 * half + i;
+                    o[i] = (short)(k < C ? stv<BF16>((v[t][i] - mean) * rstd * gamma[k] + beta[k]) : (u16)0);
+                }
+                *(v8s*)(tile + lr * LS + t * 16 + 8 * half) = o;
+            }
+        } else {
+            // rows past M stay zero
+        }
+        }
+        __syncthreads();
+    }
+
+    // 3. GEMM
+    const int ntiles = (N + 15) >> 4;
+    for (int nt0 = wave * NT; nt0 < ntiles; nt0 += 8 * NT) {
+        v8s wa[NT][KS];
+        #pragma unroll
+        for (int j = 0; j < NT; j++) {
+            // W rows are padded to a multiple of 16; with NT > 1 they would have
+            // to be padded to whole groups of NT tiles
+            const v8s* wp = (const v8s*)(Wt + (long long)((nt0 + j) * 16 + col) * KP + 8 * half);
+            #pragma unroll
+            for (int t = 0; t < KS; t++) wa[j][t] = wp[2 * t];
+        }
+        for (int mt = 0; mt < ROWS / 16; mt++) {
+            if (mt * 16 >= rows) break;
+            v8f acc[NT];
+            #pragma unroll
+            for (int j = 0; j < NT; j++) acc[j] = (v8f){0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            const u16* xr = tile + (mt * 16 + col) * LS + 8 * half;
+            #pragma unroll
+            for (int t = 0; t < KS; t++) {
+                const v8s xb = *(const v8s*)(xr + t * 16);
+                #pragma unroll
+                for (int j = 0; j < NT; j++) acc[j] = mma<BF16>(wa[j][t], xb, acc[j]);
+            }
+            const int r = mt * 16 + col;
+            if (r < rows) {
+                const long long mr = b0 + r;
+                #pragma unroll
+                for (int j = 0; j < NT; j++)
+                    #pragma unroll
+                    for (int g = 0; g < 2; g++) {
+                        const int n = (nt0 + j) * 16 + 8 * half + 4 * g;
+                        if (n < N) {
+                            u16 o[4];
+                            #pragma unroll
+                            for (int i = 0; i < 4; i++)
+                                o[i] = stv<BF16>(acc[j][4 * g + i] + (bias ? ldv<BF16>(bias[n + i]) : 0.0f));
+                            v2u ov;
+                            ov.x = (u32)o[0] | ((u32)o[1] << 16);
+                            ov.y = (u32)o[2] | ((u32)o[3] << 16);
+                            *(v2u*)(Y + mr * ldy + n) = ov;
+                        }
+                    }
+            }
+        }
+    }
+}
+
+// 64 rows per block (128 rows: 2x LDS, the staging, LayerNorm and GEMM phases of
+// fewer resident blocks overlap less, 20-30% slower); one output tile per wave
+// step (2 or 4: more registers, slower)
+#define LNG(NAME, BF, RES) extern "C" __global__ void __launch_bounds__(256) lng_##NAME(     const u16* x, int ldx, const u16* a, int lda, u16* sum_out, const float* gamma, const float* beta,     int C, float eps, const u16* W, const u16* bias, u16* Y, int ldy, long long M, int N)     { lng<BF, 12, true, RES, 1, LNG_ROWS>(x, ldx, a, lda, sum_out, gamma, beta, C, eps, W, bias, Y, ldy, M, N); }
+#define LNG_ROWS 64
+LNG(f16_ln, false, false) LNG(f16_lnres, false, true) LNG(bf16_ln, true, false) LNG(bf16_lnres, true, true)
+"""
 
 # name -> (source, kernel names, extra compiler options)
 _PROGRAMS: dict[str, tuple[str, list[str], list[str]]] = {
@@ -2144,6 +2353,12 @@ _PROGRAMS: dict[str, tuple[str, list[str], list[str]]] = {
         ["-std=c++17"],
     ),
     # gfx12 (RDNA4) only, like win_attn_wmma
+    "ln_gemm": (
+        _LNG_SRC,
+        [f"lng_{s}_{v}" for s in ("f16", "bf16") for v in ("ln", "lnres")],
+        ["-std=c++17"],
+    ),
+    # gfx12 (RDNA4) only, like win_attn_wmma
     "ocab_wmma": (
         _OCAB_SRC,
         [f"ocab_wmma_{s}_{kd}" for s in ("bf16", "f16") for kd in (16, 32, 64)],
@@ -2167,7 +2382,7 @@ _PROGRAMS: dict[str, tuple[str, list[str], list[str]]] = {
         + [f"gate_mix_v_{s}" for s in _DTYPE_SUFFIX.values()]
         + [f"hab_ln_{s}" for s in _DTYPE_SUFFIX.values()]
         + [f"ln_nchw_{s}" for s in _DTYPE_SUFFIX.values()]
-        + ["hab_ln_bf16_c16", "ln_nchw_bf16_i16"],
+        + ["hab_ln_bf16_c16", "ln_nchw_bf16_i16", "ln_nchw_f32_i16"],
         [],
     ),
     # exact PyTorch rounding: no fused multiply-add
@@ -3222,6 +3437,124 @@ def padded_linear(
     return out if n_full == N else out[..., :N]
 
 
+# SPANDREL_LNG=0 turns the fused LayerNorm + linear kernel off (A/B tests)
+_lng = os.environ.get("SPANDREL_LNG", "").strip() != "0"
+_lng_failed = False
+_LNG_ROWS = 64  # token rows per block, as LNG_ROWS in _LNG_SRC
+
+
+def can_ln_linear(x: torch.Tensor, lin: torch.nn.Module) -> bool:
+    """Whether ln_linear can run lin(LayerNorm(x)) for this x (gfx12 only)."""
+    C = x.shape[-1]  # noqa: N806
+    w = getattr(lin, "weight", None)
+    return (
+        _lng
+        and not _lng_failed
+        and isinstance(lin, torch.nn.Linear)
+        and x.is_cuda
+        and x.dtype in (torch.float16, torch.bfloat16)
+        and w is not None
+        and w.dtype == x.dtype
+        and not x.requires_grad
+        and x.is_contiguous()
+        and C % 4 == 0
+        and C <= 192
+        and w.shape[1] == C
+        and w.shape[0] % 4 == 0
+        and x.data_ptr() % 16 == 0
+        and _is_gfx12(x.device.index or 0)
+    )
+
+
+def _lng_weights(lin: torch.nn.Linear) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """lin's weight zero padded to [N rounded up to 16, 192] and its bias (cached)."""
+    w, bias = lin.weight, lin.bias
+    N, K = w.shape  # noqa: N806
+    key = (
+        w.data_ptr(),
+        version_of(w),
+        w.dtype,
+        None if bias is None else (bias.data_ptr(), version_of(bias)),
+    )
+    cached = lin.__dict__.get("_spandrel_lng_w")
+    if cached is None or cached[0] != key:
+        # rows padded to a multiple of 16 (the kernel reads whole output tiles)
+        wp = torch.zeros((-(-N // 16) * 16, 192), device=w.device, dtype=w.dtype)
+        wp[:N, :K] = w.detach()
+        bp = None
+        if bias is not None:
+            # zero padded like the rows: outputs past N (pad_out) read it
+            bp = torch.zeros((wp.shape[0],), device=w.device, dtype=w.dtype)
+            bp[:N] = bias.detach()
+        cached = (key, wp, bp)
+        lin.__dict__["_spandrel_lng_w"] = cached
+    return cached[1], cached[2]
+
+
+def ln_linear(
+    x: torch.Tensor,
+    lin: torch.nn.Linear,
+    gamma: torch.Tensor,
+    beta: torch.Tensor,
+    eps: float,
+    residual: torch.Tensor | None = None,
+) -> tuple[torch.Tensor | None, torch.Tensor]:
+    """
+    lin(LayerNorm(x)) in one kernel (see can_ln_linear); the normalized rows are
+    never written to memory. With `residual`: (x + residual, lin(LayerNorm(x +
+    residual))), the sum rounded to x's dtype first like layer_norm; otherwise
+    (None, ...). gamma/beta: float32 contiguous. residual may be a [..., :C] view
+    of wider rows (padded_linear with pad_out).
+    """
+    C = x.shape[-1]  # noqa: N806
+    M = x.numel() // C  # noqa: N806
+    wp, bp = _lng_weights(lin)
+    N = lin.weight.shape[0]  # noqa: N806
+    y = torch.empty((*x.shape[:-1], N), device=x.device, dtype=x.dtype)
+    sum_out = None
+    lda = 0
+    if residual is not None:
+        lda = _row_view_ld(residual, C) or C
+        if lda == C or lda % 4 or residual.data_ptr() % 8:
+            residual = residual.contiguous()
+            lda = C
+        sum_out = torch.empty_like(x)
+    sfx = "bf16" if x.dtype == torch.bfloat16 else "f16"
+    name = f"lng_{sfx}_{'lnres' if residual is not None else 'ln'}"
+    hip = _get_hip()
+    hip.launch(
+        hip.get(x.device.index or 0, "ln_gemm", name),
+        ((M + _LNG_ROWS - 1) // _LNG_ROWS, 1, 1),
+        (256, 1, 1),
+        [
+            ctypes.c_void_p(x.data_ptr()),
+            ctypes.c_int(C),
+            ctypes.c_void_p(residual.data_ptr() if residual is not None else 0),
+            ctypes.c_int(lda),
+            ctypes.c_void_p(sum_out.data_ptr() if sum_out is not None else 0),
+            ctypes.c_void_p(gamma.data_ptr()),
+            ctypes.c_void_p(beta.data_ptr()),
+            ctypes.c_int(C),
+            ctypes.c_float(eps),
+            ctypes.c_void_p(wp.data_ptr()),
+            ctypes.c_void_p(bp.data_ptr() if bp is not None else 0),
+            ctypes.c_void_p(y.data_ptr()),
+            ctypes.c_int(N),
+            ctypes.c_int64(M),
+            ctypes.c_int(N),
+        ],
+        _stream(x),
+    )
+    return sum_out, y
+
+
+def ln_linear_failed(e: Exception) -> None:
+    """Turns ln_linear off for the rest of the process after a failure."""
+    global _lng_failed
+    _lng_failed = True
+    logger.warning("HIP LayerNorm + linear kernel failed, falling back: %s", e)
+
+
 def gated_mix_layer_norm(
     x: torch.Tensor,
     a: torch.Tensor,
@@ -3282,23 +3615,27 @@ def layer_norm_with_image(
     H: int,  # noqa: N803
     W: int,  # noqa: N803
     image_fp16: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    tokens_out: bool = True,
+) -> tuple[torch.Tensor | None, torch.Tensor]:
     """
     LayerNorm of contiguous (B, H*W, C) tokens, returned both as tokens and as
     a contiguous (B, C, H, W) image, bit-identical to permuting the tokens.
-    image_fp16 (bf16 x only): the image is fp16, holding the same values.
+    image_fp16 (bf16 or float32 x): the image is fp16; from bf16 it holds the
+    same values, from float32 (an FP16 model's FP32 trunk) the rounded ones.
+    tokens_out=False: only the image (None for the tokens).
     """
     B, L, C = x.shape  # noqa: N806
     if C > 256 or L != H * W:
         raise ValueError("unsupported shape")
     tokens = B * L
-    out = torch.empty_like(x)
+    out = torch.empty_like(x) if tokens_out else None
     name = f"ln_nchw_{_DTYPE_SUFFIX[x.dtype]}"
     img_dtype = x.dtype
     if image_fp16:
-        if x.dtype != torch.bfloat16:
-            raise ValueError("image_fp16 needs a bf16 input")
-        name, img_dtype = "ln_nchw_bf16_i16", torch.float16
+        if x.dtype not in (torch.bfloat16, torch.float32):
+            raise ValueError("image_fp16 needs a bf16 or float32 input")
+        name = "ln_nchw_bf16_i16" if x.dtype == torch.bfloat16 else "ln_nchw_f32_i16"
+        img_dtype = torch.float16
     img = torch.empty((B, C, H, W), device=x.device, dtype=img_dtype)
     hip = _get_hip()
     hip.launch(
@@ -3307,7 +3644,7 @@ def layer_norm_with_image(
         (256, 1, 1),
         [
             ctypes.c_void_p(x.data_ptr()),
-            ctypes.c_void_p(out.data_ptr()),
+            ctypes.c_void_p(out.data_ptr() if out is not None else 0),
             ctypes.c_void_p(img.data_ptr()),
             ctypes.c_void_p(gamma.data_ptr()),
             ctypes.c_void_p(beta.data_ptr()),
@@ -3537,10 +3874,11 @@ def tokens_to_image(
     H: int,  # noqa: N803
     W: int,  # noqa: N803
     dtype: torch.dtype | None = None,
+    scale: float = 1.0,
 ) -> torch.Tensor | None:
     """
-    rearrange(x, "b (h w) c -> b c h w").contiguous().to(dtype) for contiguous
-    token rows x (B, H*W, C), or None if no kernel covers the dtypes.
+    (rearrange(x, "b (h w) c -> b c h w") * scale).contiguous().to(dtype) for
+    contiguous token rows x (B, H*W, C), or None if no kernel covers the dtypes.
     """
     dtype = dtype or x.dtype
     if not x.is_cuda or not x.is_contiguous() or x.dim() != 3 or x.shape[1] != H * W:
@@ -3560,17 +3898,23 @@ def tokens_to_image(
             ctypes.c_void_p(y.data_ptr()),
             ctypes.c_int(C),
             ctypes.c_int64(L),
+            ctypes.c_float(scale),
         ],
         _stream(x),
     )
     return y
 
 
-def image_add_tokens(res: torch.Tensor, img: torch.Tensor) -> torch.Tensor | None:
+def image_add_tokens(
+    res: torch.Tensor,
+    img: torch.Tensor,
+    scale: float = 1.0,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor | None:
     """
-    res + rearrange(img, "b c h w -> b (h w) c") as contiguous (B, H*W, C) rows,
-    in PyTorch's promoted dtype, for contiguous res (B, L, C) and img
-    (B, C, H, W); None if no kernel covers the dtypes.
+    res + scale * rearrange(img, "b c h w -> b (h w) c") as contiguous (B, H*W, C)
+    rows, in out_dtype (default PyTorch's promoted dtype), for contiguous res
+    (B, L, C) and img (B, C, H, W); None if no kernel covers the dtypes.
     """
     if not (res.is_cuda and res.is_contiguous() and img.is_contiguous()):
         return None
@@ -3579,7 +3923,7 @@ def image_add_tokens(res: torch.Tensor, img: torch.Tensor) -> torch.Tensor | Non
     B, L, C = res.shape  # noqa: N806
     if img.shape[0] != B or img.shape[1] != C or img.shape[2] * img.shape[3] != L:
         return None
-    out_dtype = torch.promote_types(res.dtype, img.dtype)
+    out_dtype = out_dtype or torch.promote_types(res.dtype, img.dtype)
     key = tuple(_DTYPE_SUFFIX.get(t) for t in (res.dtype, img.dtype, out_dtype))
     if key not in _LAYOUT_I2T:
         return None
@@ -3595,6 +3939,7 @@ def image_add_tokens(res: torch.Tensor, img: torch.Tensor) -> torch.Tensor | Non
             ctypes.c_void_p(out.data_ptr()),
             ctypes.c_int(C),
             ctypes.c_int64(L),
+            ctypes.c_float(scale),
         ],
         _stream(res),
     )

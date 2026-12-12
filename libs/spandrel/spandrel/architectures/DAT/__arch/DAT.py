@@ -1075,6 +1075,9 @@ class DAT(nn.Module):
         x = self.before_RG(x)
         for layer in self.layers:
             x = layer(x, x_size)
+        fast = _rocm.norm_as_image(self, x, H, W)
+        if fast is not None:
+            return fast
         x = self.norm(x)
         fast = _rocm.tokens_as_image(self, x, H, W)
         if fast is not None:

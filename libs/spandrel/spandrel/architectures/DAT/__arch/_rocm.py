@@ -465,7 +465,22 @@ def _asa_fused_attention(module, qkv, B, H, W, _H, _W, C, shifted, device):  # n
     return out.view(B, H * W, C)
 
 
-def adaptive_spatial_attention(module: nn.Module, x, H, W):  # noqa: N803
+def _qkv(module: nn.Module, x: torch.Tensor, ln) -> torch.Tensor:
+    """
+    module.qkv(x), or with ln = (gamma, beta, eps) module.qkv(LayerNorm(x)) through
+    the fused kernel (kernels.ln_linear), falling back to the two separate kernels.
+    """
+    if ln is None:
+        return kernels.padded_linear(module.qkv, x)
+    try:
+        return kernels.ln_linear(x, module.qkv, *ln)[1]
+    except Exception as e:  # noqa: BLE001
+        kernels.ln_linear_failed(e)
+        _, n = kernels.layer_norm(x, ln[0], ln[1], ln[2], out_ld=_k_width(x.shape[-1]))
+        return kernels.padded_linear(module.qkv, n)
+
+
+def adaptive_spatial_attention(module: nn.Module, x, H, W, ln=None):  # noqa: N803
     """
     Adaptive_Spatial_Attention and Adaptive_Channel_Attention both run a
     depthwise conv branch next to their attention and mix the two through the
@@ -483,7 +498,7 @@ def adaptive_spatial_attention(module: nn.Module, x, H, W):  # noqa: N803
         return None
     try:
         B, L, C = x.shape
-        qkv_lin = kernels.padded_linear(module.qkv, x)  # B, L, 3C
+        qkv_lin = _qkv(module, x, ln)  # B, L, 3C
         qkv = qkv_lin.reshape(B, -1, 3, C).permute(2, 0, 1, 3)  # 3, B, L, C
 
         max_split_size = max(module.split_size[0], module.split_size[1])
@@ -592,7 +607,7 @@ def _fused_channel_attention(module: nn.Module, qkv_lin: torch.Tensor):
     return v @ m.transpose(1, 2)
 
 
-def adaptive_channel_attention(module: nn.Module, x, H, W):  # noqa: N803
+def adaptive_channel_attention(module: nn.Module, x, H, W, ln=None):  # noqa: N803
     """See adaptive_spatial_attention."""
     global _aim_failed
     if not _aim_usable(module, x):
@@ -600,7 +615,7 @@ def adaptive_channel_attention(module: nn.Module, x, H, W):  # noqa: N803
     try:
         B, N, C = x.shape
         heads = module.num_heads
-        qkv_lin = kernels.padded_linear(module.qkv, x)  # B, N, 3C
+        qkv_lin = _qkv(module, x, ln)  # B, N, 3C
         attened_x = _fused_channel_attention(module, qkv_lin)
         if attened_x is None:
             q = qkv_lin[..., :C].view(B, N, heads, C // heads).permute(0, 2, 3, 1)
@@ -721,23 +736,42 @@ def dat_block(module: nn.Module, x, x_size):
         c = x.shape[-1]
         # the branches' dtype: FP16 under an FP32 trunk (fp32_last_group), else x's
         wd = module.norm1.weight.dtype
-        _, n1 = kernels.layer_norm(
-            x, g1, b1, module.norm1.eps, out_ld=_k_width(c), out_dtype=wd
-        )
-        a = module.drop_path(module.attn(n1, H, W))
+        attn = module.attn
+        a = None
+        # norm1 inside the qkv GEMM (kernels.ln_linear) when the attention takes
+        # the fast path; it returns None (nothing computed) otherwise
+        fast_attn = _ATTN_WITH_LN.get(type(attn).__name__)
+        if fast_attn is not None and wd == x.dtype and kernels.can_ln_linear(x, attn.qkv):
+            a = fast_attn(attn, x, H, W, ln=(g1, b1, module.norm1.eps))
+        if a is None:
+            _, n1 = kernels.layer_norm(
+                x, g1, b1, module.norm1.eps, out_ld=_k_width(c), out_dtype=wd
+            )
+            a = attn(n1, H, W)
+        a = module.drop_path(a)
         ffn = module.ffn
         fused = _fused_ffn and _sgfn_fusable(ffn)
-        s, n2 = kernels.layer_norm(
-            x,
-            g2,
-            b2,
-            module.norm2.eps,
-            residual=a,
-            out_ld=_k_width(c) if fused else None,
-            out_dtype=wd,
-        )
+        h = None
+        if fused and wd == x.dtype and kernels.can_ln_linear(x, ffn.fc1):
+            # residual add + norm2 inside the fc1 GEMM
+            try:
+                s, h = kernels.ln_linear(x, ffn.fc1, g2, b2, module.norm2.eps, residual=a)
+            except Exception as e:  # noqa: BLE001
+                kernels.ln_linear_failed(e)
+                h = None
+        if h is None:
+            s, n2 = kernels.layer_norm(
+                x,
+                g2,
+                b2,
+                module.norm2.eps,
+                residual=a,
+                out_ld=_k_width(c) if fused else None,
+                out_dtype=wd,
+            )
+            if fused:
+                h = kernels.padded_linear(ffn.fc1, n2)
         if fused:
-            h = kernels.padded_linear(ffn.fc1, n2)
             if kernels.can_spatial_gate(h, H, W):
                 # SGFN with its GELU applied while the spatial gate loads
                 gamma, beta, weight, bias = _sg_params(ffn.sg)
@@ -760,6 +794,13 @@ def dat_block(module: nn.Module, x, x_size):
         _ln_failed = True
         logger.warning("HIP LayerNorm kernel failed, falling back: %s", e)
         return None
+
+
+# attention fast paths that can take norm1 into their qkv GEMM (see dat_block)
+_ATTN_WITH_LN = {
+    "Adaptive_Spatial_Attention": adaptive_spatial_attention,
+    "Adaptive_Channel_Attention": adaptive_channel_attention,
+}
 
 
 # --- residual group tail and the body's image ------------------------------------
@@ -785,6 +826,42 @@ def _layout_usable(module: nn.Module, x: torch.Tensor) -> bool:
     )
 
 
+# fp32_last_group's FP32 convolutions in FP16 with scaled values (see below);
+# SPANDREL_DAT_FP32_CONV=1 keeps them in FP32
+_scaled_fp32_conv = os.environ.get("SPANDREL_DAT_FP32_CONV", "").strip() != "1"
+# A power of two, so the scaling itself is exact. The trunk reaches ~1e5 and the
+# last group's conv ~7e5 (trained HAT-L) where FP16 ends at 65504; / 32 keeps
+# both below it.
+_CONV_SCALE = 32.0
+
+
+def _scaled_fp16_conv(conv: nn.Module, x, res, H, W):  # noqa: N803
+    """
+    res + conv(x) for an FP32Conv2d (fp32_last_group) with FP16 weights, computed
+    in FP16 as s * conv2(x / s), conv2 being conv with its bias divided by s. The
+    transposing kernel scales the tokens and casts them to FP16, the transposing
+    add takes the sum with res in FP32. About half the time of the FP32
+    convolution; the values differ from FP32 only by FP16 rounding of the
+    convolution's input and output. Returns float32 rows, or None.
+    """
+    if conv.weight.dtype != torch.float16 or x.dtype not in (torch.float16, torch.float32):
+        return None
+    s = _CONV_SCALE
+    img = kernels.tokens_to_image(x.contiguous(), H, W, torch.float16, scale=1.0 / s)
+    if img is None:
+        return None
+    key = None if conv.bias is None else (conv.bias.data_ptr(), version_of(conv.bias))
+    cached = conv.__dict__.get("_spandrel_scaled_bias")
+    if cached is None or cached[0] != key:
+        b = None if conv.bias is None else (conv.bias.detach().float() / s).half()
+        cached = (key, b)
+        conv.__dict__["_spandrel_scaled_bias"] = cached
+    y = F.conv2d(img, conv.weight, cached[1], conv.stride, conv.padding, conv.dilation, conv.groups)
+    return kernels.image_add_tokens(
+        res.contiguous(), y.contiguous(), scale=s, out_dtype=torch.float32
+    )
+
+
 def residual_group_tail(module: nn.Module, x, res, x_size):
     """
     ResidualGroup's res + conv(x) with x as a (B, C, H, W) image, or None. The
@@ -798,6 +875,10 @@ def residual_group_tail(module: nn.Module, x, res, x_size):
         return None
     H, W = x_size  # noqa: N806
     try:
+        if _scaled_fp32_conv and _conv_input_dtype(conv) != conv.weight.dtype:
+            out = _scaled_fp16_conv(conv, x, res, H, W)
+            if out is not None:
+                return out
         img = kernels.tokens_to_image(x.contiguous(), H, W, _conv_input_dtype(conv))
         if img is None:
             return None
@@ -806,6 +887,39 @@ def residual_group_tail(module: nn.Module, x, res, x_size):
         if out is None:
             out = res + y.flatten(2).transpose(1, 2)
         return out
+    except Exception as e:  # noqa: BLE001
+        _layout_failed = True
+        logger.warning("HIP layout kernels failed, falling back: %s", e)
+        return None
+
+
+def norm_as_image(module: nn.Module, x, H, W):  # noqa: N803
+    """
+    The model's final norm and rearrange(x, "b (h w) c -> b c h w") in one pass,
+    or None. With fp32_last_group (FP16 weights over the FP32 trunk) the norm
+    reads float32 and the image is fp16, like FP32LayerNorm's output.
+    """
+    global _layout_failed
+    norm = module.norm
+    if (
+        not _layout_usable(module, x)
+        or not isinstance(norm, nn.LayerNorm)
+        or not norm.elementwise_affine
+        or norm.bias is None
+        or tuple(norm.normalized_shape) != (x.shape[-1],)
+        or x.shape[-1] > 256
+        or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+    ):
+        return None
+    wd = norm.weight.dtype
+    mixed = x.dtype == torch.float32 and wd == torch.float16
+    if wd != x.dtype and not mixed:
+        return None
+    try:
+        g, b = _ln_params(norm)
+        return kernels.layer_norm_with_image(
+            x.contiguous(), g, b, norm.eps, H, W, image_fp16=mixed, tokens_out=False
+        )[1]
     except Exception as e:  # noqa: BLE001
         _layout_failed = True
         logger.warning("HIP layout kernels failed, falling back: %s", e)
