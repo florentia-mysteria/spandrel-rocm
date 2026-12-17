@@ -156,6 +156,8 @@ def residual_group_tail(module: nn.Module, x, res, x_size):
         if out is None:
             out = res + y.flatten(2).transpose(1, 2)
         return out
+    except torch.cuda.OutOfMemoryError:
+        raise  # the caller may retry with a smaller tile
     except Exception as e:  # noqa: BLE001
         _layout_failed = True
         logger.warning("HIP layout kernels failed, falling back: %s", e)
@@ -189,6 +191,8 @@ def norm_as_image(module: nn.Module, x, H, W):  # noqa: N803
         return kernels.layer_norm_with_image(
             x.contiguous(), g, b, norm.eps, H, W, image_fp16=mixed, tokens_out=False
         )[1]
+    except torch.cuda.OutOfMemoryError:
+        raise  # the caller may retry with a smaller tile
     except Exception as e:  # noqa: BLE001
         _layout_failed = True
         logger.warning("HIP layout kernels failed, falling back: %s", e)
@@ -202,6 +206,8 @@ def tokens_as_image(module: nn.Module, x, H, W):  # noqa: N803
         return None
     try:
         return kernels.tokens_to_image(x.contiguous(), H, W)
+    except torch.cuda.OutOfMemoryError:
+        raise  # the caller may retry with a smaller tile
     except Exception as e:  # noqa: BLE001
         _layout_failed = True
         logger.warning("HIP layout kernels failed, falling back: %s", e)

@@ -316,6 +316,8 @@ def hab_forward(module: nn.Module, x, x_size, rpi_sa):  # noqa: ANN001
             out = _hab_fused(module, x, h, w, rpi_sa)
             if out is not None:
                 return out
+        except torch.cuda.OutOfMemoryError:
+            raise  # the caller may retry with a smaller tile
         except Exception as e:  # noqa: BLE001
             kernels.ln_linear_failed(e)
     if mixed:  # the plain path promotes the sums
@@ -367,6 +369,8 @@ def hab_forward(module: nn.Module, x, x_size, rpi_sa):  # noqa: ANN001
             x, attn_x, conv, ca, float(module.conv_scale), g2, b2, module.norm2.eps
         )
         return s + module.mlp(n2)
+    except torch.cuda.OutOfMemoryError:
+        raise  # the caller may retry with a smaller tile
     except Exception as e:  # noqa: BLE001
         _failed = True
         logger.warning("HIP HAT block failed, falling back: %s", e)
@@ -463,6 +467,8 @@ def ocab_forward(module: nn.Module, x, x_size, rpi):  # noqa: ANN001
             x, g2, b2, module.norm2.eps, residual=module.proj(out.view(b, n, c))
         )
         return s + module.mlp(n2)
+    except torch.cuda.OutOfMemoryError:
+        raise  # the caller may retry with a smaller tile
     except Exception as e:  # noqa: BLE001
         _ocab_failed = True
         logger.warning("HIP OCAB kernel failed, falling back: %s", e)

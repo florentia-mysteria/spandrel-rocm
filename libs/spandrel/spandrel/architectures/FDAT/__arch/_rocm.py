@@ -267,6 +267,8 @@ def fdat_block(module: nn.Module, x: torch.Tensor, H: int, W: int):  # noqa: N80
                 s.view(-1, c), h.view(-1, h.shape[-1]), ffn.fc2.weight.t()
             ).view(s.shape)
         return s + ffn.fc2(h)
+    except torch.cuda.OutOfMemoryError:
+        raise  # the caller may retry with a smaller tile
     except Exception as e:  # noqa: BLE001
         _failed = True
         logger.warning("HIP FDAT block failed, falling back: %s", e)

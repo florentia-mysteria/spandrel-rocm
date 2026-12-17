@@ -164,6 +164,8 @@ def rrdb_forward(module: nn.Module, x: torch.Tensor) -> torch.Tensor | None:
         out = cur[:, :nf]
         setattr(out, _BUFFER, cur)  # lets the next RRDB reuse cur (_input_buffer)
         return out
+    except torch.cuda.OutOfMemoryError:
+        raise  # the caller may retry with a smaller tile
     except Exception as e:  # noqa: BLE001
         _failed = True
         logger.warning("HIP RRDB kernels failed, falling back: %s", e)

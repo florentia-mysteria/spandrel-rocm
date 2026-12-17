@@ -68,7 +68,8 @@ class _Lt:
         self.lib = ctypes.CDLL(str(_library_path()))
         self.handle = _vp()
         self._chk(self.lib.hipblasLtCreate(ctypes.byref(self.handle)), "hipblasLtCreate")
-        self.plans: dict[tuple[object, ...], _Plan] = {}
+        # None: no memory to time this shape's candidates, F.linear runs it
+        self.plans: dict[tuple[object, ...], _Plan | None] = {}
         self.workspace: dict[int, torch.Tensor] = {}
         self.alpha, self.beta = ctypes.c_float(1.0), ctypes.c_float(0.0)
 
@@ -134,15 +135,30 @@ class _Lt:
             "hipblasLtMatmul",
         )
 
-    def plan(self, x2: torch.Tensor, w: torch.Tensor, bias) -> _Plan:
-        """The plan for out (M, N) = x2 (M, K, row stride ldb) @ w^T + bias."""
+    def plan(self, x2: torch.Tensor, w: torch.Tensor, bias) -> _Plan | None:
+        """
+        The plan for out (M, N) = x2 (M, K, row stride ldb) @ w^T + bias, or None
+        if timing the candidates ran out of memory: it holds a few more outputs
+        than the product itself, which may still fit.
+        """
         m, k = x2.shape
         n = w.shape[0]
         ldb = x2.stride(0)
         key = (m, n, k, ldb, x2.dtype, bias is not None, x2.device)
-        p = self.plans.get(key)
-        if p is not None:
-            return p
+        if key in self.plans:
+            return self.plans[key]
+        try:
+            p = self._timed_plan(x2, w, bias)
+        except torch.cuda.OutOfMemoryError:
+            logger.debug("No memory to time hipBLASLt for %s, using F.linear", key[:5])
+            p = None
+        self.plans[key] = p
+        return p
+
+    def _timed_plan(self, x2: torch.Tensor, w: torch.Tensor, bias) -> _Plan:
+        m, k = x2.shape
+        n = w.shape[0]
+        ldb = x2.stride(0)
         dt = _DTYPES[x2.dtype]
         desc = _vp()
         self._chk(
@@ -201,6 +217,8 @@ class _Lt:
                     self.matmul(trial, w, x2, bias, out)
                 torch.cuda.synchronize(x2.device)
                 ms = (time.perf_counter() - t) * 1000 / 8
+            except torch.cuda.OutOfMemoryError:
+                raise
             except RuntimeError:
                 continue
             if best is None or ms < best[0]:
@@ -208,8 +226,9 @@ class _Lt:
         if best is None:
             raise RuntimeError("no hipBLASLt candidate matched F.linear")
         p = _Plan(desc, a, b, d, best[1])
-        self.plans[key] = p
-        logger.debug("hipBLASLt plan %s: %.3f ms of %d candidates", key[:5], best[0], len(cands))
+        logger.debug(
+            "hipBLASLt plan %s: %.3f ms of %d candidates", (m, n, k, ldb), best[0], len(cands)
+        )
         return p
 
 
@@ -265,9 +284,13 @@ def linear(x: torch.Tensor, w: torch.Tensor, bias: torch.Tensor | None) -> torch
             if _lt is None:
                 _lt = _Lt()
             plan = _lt.plan(x2, w, bias)
+        if plan is None:
+            return None
         out = torch.empty((m, w.shape[0]), device=x.device, dtype=x.dtype)
         _lt.matmul(plan, w, x2, bias, out)
         return out.view(*lead, w.shape[0])
+    except torch.cuda.OutOfMemoryError:
+        raise  # the caller may retry with a smaller tile
     except Exception as e:  # noqa: BLE001
         _failed = True
         logger.warning("hipBLASLt direct path failed, using F.linear: %s", e)

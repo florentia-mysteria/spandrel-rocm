@@ -104,6 +104,8 @@ def patch_depthwise_convs(model: nn.Module) -> None:
                 )
             try:
                 return dwconv3x3(x, cache["w"], cache["b"])  # type: ignore[arg-type]
+            except torch.cuda.OutOfMemoryError:
+                raise  # the caller may retry with a smaller tile
             except Exception as e:  # noqa: BLE001
                 _dwconv_failed = True
                 logger.warning(
