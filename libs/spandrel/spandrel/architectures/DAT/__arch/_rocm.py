@@ -204,6 +204,8 @@ def spatial_attention(module: nn.Module, qkv, H, W, mask):  # noqa: N803
             _bias_t(module),
             _mask_labels(mask) if mask is not None else None,
         )
+    except torch.cuda.OutOfMemoryError:
+        raise  # the caller may retry with a smaller tile
     except Exception as e:  # noqa: BLE001
         _attention_failed = True
         logger.warning("HIP window attention kernel failed, falling back: %s", e)
@@ -259,6 +261,8 @@ def spatial_gate(module: nn.Module, x, H, W):  # noqa: N803
     try:
         gamma, beta, weight, bias = _sg_params(module)
         return kernels.spatial_gate(x, H, W, gamma, beta, module.norm.eps, weight, bias)
+    except torch.cuda.OutOfMemoryError:
+        raise  # the caller may retry with a smaller tile
     except Exception as e:  # noqa: BLE001
         _spatial_gate_failed = True
         logger.warning("HIP spatial gate kernel failed, falling back: %s", e)
@@ -349,16 +353,103 @@ def _aim_params(module: nn.Module, dtype: torch.dtype):
         # once here, not a device sync per call)
         w2.reshape(-1).contiguous(),
         float(b2) if b2 is not None else 0.0,
+        _mix_maps(w1.to(dtype), b1, w2),
     )
     module.__dict__["_spandrel_aim_params"] = (key, params)
     return params
 
 
-def _channel_map(module: nn.Module, t: torch.Tensor) -> torch.Tensor:
-    """channel_interaction(t as an image) as (B, 1, C), from the token layout."""
-    B, _, C = t.shape
-    pooled = torch.mean(t, dim=1, dtype=torch.float32).to(t.dtype).view(B, C, 1, 1)
-    out = pooled
+def _mix_maps(w1: torch.Tensor, b1: torch.Tensor, w2: torch.Tensor):
+    """The spatial map's layers zero padded for kernels.mix_linear, or None."""
+    j, c = w1.shape
+    if j > 16 or c > 192:
+        return None
+    w1p = w1.new_zeros(16, 192)
+    w1p[:j, :c] = w1
+    b1p, w2p = (torch.zeros(16, device=w1.device) for _ in range(2))
+    b1p[:j] = b1.float()
+    w2p[:j] = w2.reshape(-1).float()
+    return w1p, b1p, w2p
+
+
+def _mix_proj(module: nn.Module, t, o, channel_map, params, t_is_attn: bool):
+    """
+    proj(t * sigmoid(channel_map) + o * sigmoid(spatial_interaction(t))): the end of
+    both adaptive attentions; t is the attention's output or the conv branch's.
+    """
+    if params[8] is not None:
+        out = kernels.mix_linear(module.proj, t, o, channel_map, *params[8], params[7])
+        if out is not None:
+            return out
+    a, b = (t, o) if t_is_attn else (o, t)
+    x = kernels.gate_mix(
+        a,
+        b,
+        _spatial_map(t, params),  # B, L, 1
+        channel_map,
+        a_uses_tok=not t_is_attn,
+        out_ld=_k_width(t.shape[-1]),
+    )
+    return kernels.padded_linear(module.proj, x, pad_out=True)
+
+
+def _ci_params(module: nn.Module):
+    """
+    channel_interaction as (w1, b1, w2, b2) for kernels.channel_map, the BatchNorm
+    folded into w1 and b1 (exact in eval mode), or None if it is built differently.
+    """
+    _, c1, bn, act, c2 = module.channel_interaction
+    tensors = [t for m in (c1, bn, c2) for t in m.state_dict().values()]
+    key = tuple((t.data_ptr(), version_of(t)) for t in tensors)
+    cached = module.__dict__.get("_spandrel_ci_params")
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    params = None
+    if (
+        all(
+            isinstance(c, nn.Conv2d) and c.kernel_size == (1, 1) and c.groups == 1
+            for c in (c1, c2)
+        )
+        and c1.out_channels <= 256
+        and isinstance(bn, nn.BatchNorm2d)
+        and isinstance(act, nn.GELU)
+        and act.approximate == "none"
+    ):
+        scale, shift = _bn_scale_shift(bn)
+        w1 = c1.weight.detach().float().flatten(1) * scale[:, None]
+        b1 = (c1.bias.detach().float() if c1.bias is not None else 0.0) * scale + shift
+        w2 = c2.weight.detach().float().flatten(1)
+        b2 = c2.bias.detach().float() if c2.bias is not None else w2.new_zeros(len(w2))
+        params = tuple(t.detach().contiguous() for t in (w1, b1, w2, b2))
+    module.__dict__["_spandrel_ci_params"] = (key, params)
+    return params
+
+
+def _channel_map(
+    module: nn.Module,
+    t: torch.Tensor,
+    sums: torch.Tensor | None = None,
+    m: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """
+    channel_interaction(t as an image) as (B, 1, C), from the token layout.
+    sums: t's sum over the tokens, (B, C) float32, if already known; with m,
+    t = u @ m^T and sums is u's sum (DAT's channel attention, t never made).
+    """
+    B, L, C = t.shape
+    params = _ci_params(module)
+    if sums is not None and params is not None:
+        return kernels.channel_map(sums, *params, t.dtype, 1.0 / L, m).view(B, 1, C)
+    if sums is None:
+        pooled = torch.mean(t, dim=1, dtype=torch.float32)
+    else:
+        pooled = sums / L
+        if m is not None:
+            pooled = torch.bmm(pooled.unsqueeze(1), m.float().transpose(1, 2))
+            pooled = pooled.squeeze(1)
+    if params is not None:
+        return kernels.channel_map(pooled, *params, t.dtype).view(B, 1, C)
+    out = pooled.to(t.dtype).view(B, C, 1, 1)
     for m in list(module.channel_interaction)[1:]:
         out = m(out)
     return out.view(B, 1, C)
@@ -453,6 +544,25 @@ def _asa_fused_attention(module, qkv, B, H, W, _H, _W, C, shifted, device):  # n
         labels = (None, None)
         shifts = ((0, 0), (0, 0))
     out = torch.empty((B, H, W, C), device=qkv.device, dtype=qkv.dtype)
+    if (
+        (attn0.H_sp, attn0.W_sp) == (attn1.W_sp, attn1.H_sp)
+        and attn0.num_heads == attn1.num_heads
+        and float(attn0.scale) == float(attn1.scale)
+        and kernels.window_attention_pair(
+            qkv,
+            _H,
+            _W,
+            attn0.H_sp,
+            attn0.W_sp,
+            attn0.num_heads,
+            float(attn0.scale),
+            (_bias_t(attn0), _bias_t(attn1)),
+            labels,
+            out,
+            shifts,
+        )
+    ):
+        return out.view(B, H * W, C)
     for i, (q, a) in enumerate(((q0, attn0), (q1, attn1))):
         kernels.window_attention(
             q,
@@ -480,6 +590,8 @@ def _qkv(module: nn.Module, x: torch.Tensor, ln) -> torch.Tensor:
         return kernels.padded_linear(module.qkv, x)
     try:
         return kernels.ln_linear(x, module.qkv, *ln)[1]
+    except torch.cuda.OutOfMemoryError:
+        raise  # the caller may retry with a smaller tile
     except Exception as e:  # noqa: BLE001
         kernels.ln_linear_failed(e)
         _, n = kernels.layer_norm(x, ln[0], ln[1], ln[2], out_ld=_k_width(x.shape[-1]))
@@ -563,52 +675,43 @@ def adaptive_spatial_attention(module: nn.Module, x, H, W, ln=None):  # noqa: N8
             attened_x = torch.cat([x1, x2], dim=2)
 
         params = _aim_params(module, module.qkv.weight.dtype)
-        conv_x = kernels.dwconv_tokens(
-            qkv_lin, 2 * C, C, H, W, params[0], params[1], gelu=True
+        # the conv's output sum for channel_interaction, made by the conv kernel
+        conv_x, sums = kernels.dwconv_tokens(
+            qkv_lin, 2 * C, C, H, W, params[0], params[1], gelu=True, sum_of="out"
         )
-        channel_map = _channel_map(module, conv_x)  # B, 1, C
-        spatial_map = _spatial_map(attened_x, params)  # B, L, 1
-        x = kernels.gate_mix(
-            attened_x,
-            conv_x,
-            spatial_map,
-            channel_map,
-            a_uses_tok=False,
-            out_ld=_k_width(C),
+        channel_map = _channel_map(module, conv_x, sums)  # B, 1, C
+        x = _mix_proj(
+            module, attened_x, conv_x, channel_map, params, t_is_attn=True
         )
-        return module.proj_drop(kernels.padded_linear(module.proj, x, pad_out=True))
+        return module.proj_drop(x)
+    except torch.cuda.OutOfMemoryError:
+        raise  # the caller may retry with a smaller tile
     except Exception as e:  # noqa: BLE001
         _aim_failed = True
         logger.warning("HIP adaptive interaction failed, falling back: %s", e)
         return None
 
 
-def _fused_channel_attention(module: nn.Module, qkv_lin: torch.Tensor):
+def _channel_attention_matrix(module: nn.Module, qkv_lin: torch.Tensor):
     """
-    The channel attention of Adaptive_Channel_Attention in the token layout,
-    or None if the kernel cannot be used. One kernel reads q and k once for the
-    per-head q^T k and the norms over the tokens (instead of normalizing q and
-    k and a GEMM with K = tokens); normalization, temperature and softmax run
-    on the d x d matrices in float32, and attn @ v becomes one GEMM of the
-    strided v with the block diagonal of attn, written straight in the token
-    layout (no permute copy).
+    The channel attention of Adaptive_Channel_Attention as the (B, C, C) block
+    diagonal m with m[b, h*d + i, h*d + j] = attn[b, h, i, j] (attn @ v is then
+    v @ m^T in the token layout), or None if the kernel cannot be used. One
+    kernel reads q and k once for the per-head q^T k and the norms over the
+    tokens (instead of normalizing q and k and a GEMM with K = tokens);
+    normalization, temperature and softmax run on the d x d matrices in float32.
     """
     heads = module.num_heads
     if not _chan_attn or not kernels.can_channel_gram(qkv_lin, heads):
         return None
-    B, N, C3 = qkv_lin.shape  # noqa: N806
-    C = C3 // 3  # noqa: N806
-    d = C // heads
-    gram, nq, nk = kernels.channel_gram(qkv_lin, heads)
-    nq = nq.clamp_min(1e-12).view(B, heads, d, 1)
-    nk = nk.clamp_min(1e-12).view(B, heads, 1, d)
-    a = (gram / (nq * nk) * module.temperature.float()).softmax(-1)
-    # m[b, h*d + i, h*d + j] = a[b, h, i, j]
-    m = a.new_zeros(B, heads, d, heads, d)
-    m.diagonal(dim1=1, dim2=3).copy_(a.permute(0, 2, 3, 1))
-    m = m.view(B, C, C).to(qkv_lin.dtype)
+    return kernels.channel_attention_matrix(qkv_lin, heads, module.temperature)
+
+
+def _attn_v(qkv_lin: torch.Tensor, m: torch.Tensor) -> torch.Tensor:
+    """attn @ v as one GEMM of the strided v with m, straight in the token layout."""
+    C = qkv_lin.shape[-1] // 3  # noqa: N806
     v = qkv_lin[:, :, 2 * C :]
-    if B == 1:
+    if v.shape[0] == 1:
         return F.linear(v[0], m[0]).unsqueeze(0)
     return v @ m.transpose(1, 2)
 
@@ -622,8 +725,9 @@ def adaptive_channel_attention(module: nn.Module, x, H, W, ln=None):  # noqa: N8
         B, N, C = x.shape
         heads = module.num_heads
         qkv_lin = _qkv(module, x, ln)  # B, N, 3C
-        attened_x = _fused_channel_attention(module, qkv_lin)
-        if attened_x is None:
+        m = _channel_attention_matrix(module, qkv_lin)
+        attened_x = None
+        if m is None:
             q = qkv_lin[..., :C].view(B, N, heads, C // heads).permute(0, 2, 3, 1)
             k = (
                 qkv_lin[..., C : 2 * C]
@@ -639,20 +743,42 @@ def adaptive_channel_attention(module: nn.Module, x, H, W, ln=None):  # noqa: N8
             attened_x = (attn @ v).permute(0, 3, 1, 2).reshape(B, N, C)
 
         params = _aim_params(module, module.qkv.weight.dtype)
-        conv_x = kernels.dwconv_tokens(
-            qkv_lin, 2 * C, C, H, W, params[0], params[1], gelu=True
-        )
-        channel_map = _channel_map(module, attened_x)  # B, 1, C
-        spatial_map = _spatial_map(conv_x, params)  # B, N, 1
-        x = kernels.gate_mix(
-            attened_x,
-            conv_x,
-            spatial_map,
-            channel_map,
-            a_uses_tok=True,
-            out_ld=_k_width(C),
-        )
-        return module.proj_drop(kernels.padded_linear(module.proj, x, pad_out=True))
+        # the attention output's mean is mean(v) m^T (linear): v's sum comes from
+        # the conv kernel, which reads v anyway, instead of a pass over attn @ v
+        sums = None
+        if m is not None:
+            conv_x, sums = kernels.dwconv_tokens(
+                qkv_lin, 2 * C, C, H, W, params[0], params[1], gelu=True, sum_of="in"
+            )
+        else:
+            conv_x = kernels.dwconv_tokens(
+                qkv_lin, 2 * C, C, H, W, params[0], params[1], gelu=True
+            )
+        x = None
+        if m is not None and sums is not None and params[8] is not None:
+            # attn @ v inside the projection kernel: never written to memory
+            channel_map = _channel_map(module, conv_x, sums, m)  # B, 1, C
+            x = kernels.mix_linear(
+                module.proj,
+                conv_x,
+                None,
+                channel_map,
+                *params[8],
+                params[7],
+                o_from=(qkv_lin[:, :, 2 * C :], m, C // heads),
+            )
+        if x is None:
+            if attened_x is None:
+                attened_x = _attn_v(qkv_lin, m)
+            channel_map = _channel_map(
+                module, attened_x, sums, m if sums is not None else None
+            )  # B, 1, C
+            x = _mix_proj(
+                module, conv_x, attened_x, channel_map, params, t_is_attn=False
+            )
+        return module.proj_drop(x)
+    except torch.cuda.OutOfMemoryError:
+        raise  # the caller may retry with a smaller tile
     except Exception as e:  # noqa: BLE001
         _aim_failed = True
         logger.warning("HIP adaptive interaction failed, falling back: %s", e)
@@ -747,6 +873,8 @@ def dat_block(module: nn.Module, x, x_size):
             # residual add + norm2 inside the fc1 GEMM
             try:
                 s, h = kernels.ln_linear(x, ffn.fc1, g2, b2, module.norm2.eps, residual=a)
+            except torch.cuda.OutOfMemoryError:
+                raise  # the caller may retry with a smaller tile
             except Exception as e:  # noqa: BLE001
                 kernels.ln_linear_failed(e)
                 h = None
@@ -784,6 +912,8 @@ def dat_block(module: nn.Module, x, x_size):
                 return s + kernels.padded_linear(ffn.fc2, g, pad_out=True)
             return s + ffn.fc2(ffn.sg(ffn.act(h), H, W))
         return s + module.drop_path(module.ffn(n2, H, W))
+    except torch.cuda.OutOfMemoryError:
+        raise  # the caller may retry with a smaller tile
     except Exception as e:  # noqa: BLE001
         _ln_failed = True
         logger.warning("HIP LayerNorm kernel failed, falling back: %s", e)
