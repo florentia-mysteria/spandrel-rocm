@@ -2563,12 +2563,13 @@ extern "C" __global__ void __launch_bounds__(256) ocab_wmma_f16_64(const u16* qk
 // WIN: plain window attention (ows == ws, unpadded image) with a cyclic shift
 // (sy, sx) and the region labels (nW, ws*ws) of win_attn_wmmat, for square
 // windows of up to 256 tokens. Same values as win_attn_wmmat, ~10% faster.
-template <bool BF16, int KD, bool WIN>
-__device__ void ocab_wmmat(const u16* __restrict__ qkv, long long s0, long long s1, long long s2, long long s3,
+typedef v8s v8su __attribute__((aligned(4)));
+template <bool BF16, int KD, bool WIN, bool LAB>
+__device__ __forceinline__ void ocab_wmmat_t(const u16* __restrict__ qkv, long long s0, long long s1, long long s2, long long s3,
                            const float* __restrict__ biasQ, u16* __restrict__ out,
                            int H, int W, int ws, int ows, int heads, int d, float scale,
                            int chunk, const int* __restrict__ labels, int sy, int sx) {
-    constexpr int KS = KD / 16, KP = KD / 2;
+    constexpr int KS = KD / 16, KC = KD / 8;
     constexpr int QT = 2;
     extern __shared__ unsigned char lds_raw[];
     const int NQ = ws * ws, NK = ows * ows, NKp = (NK + 15) / 16 * 16;
@@ -2603,7 +2604,7 @@ __device__ void ocab_wmmat(const u16* __restrict__ qkv, long long s0, long long 
             y += sy; x += sx;
             if (y >= H) y -= H;
             if (x >= W) x -= W;
-            qlab[r] = labels ? labels[wimg * NQ + qn[r]] : 0;
+            qlab[r] = LAB ? labels[wimg * NQ + qn[r]] : 0;
         }
         const unsigned int* qp = (const unsigned int*)(qb0 + ((long long)y * W + x) * s2);
         #pragma unroll
@@ -2615,7 +2616,10 @@ __device__ void ocab_wmmat(const u16* __restrict__ qkv, long long s0, long long 
                 qb[r][s][2 * i] = (short)(u & 0xFFFFu);
                 qb[r][s][2 * i + 1] = (short)(u >> 16);
             }
-        bq[r] = biasQ + ((long long)h * NQ + qn[r]) * NK;
+        // biasQ in WMMA fragment order (heads, query tile, key tile, lane, 8):
+        // a wave reads 1 KB in a row per key tile instead of 32-byte pieces of 16
+        // rows (the memory unit was stalled 87% of the kernel, L0 hit rate 53%)
+        bq[r] = biasQ + (((long long)h * ntiles + (qt < ntiles ? qt : 0)) * (NKp / 16)) * 256 + lane * 8;
         m[r] = -__builtin_inff(); lsum[r] = 0.0f;
         #pragma unroll
         for (int t = 0; t < KS; t++) o[r][t] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
@@ -2624,8 +2628,11 @@ __device__ void ocab_wmmat(const u16* __restrict__ qkv, long long s0, long long 
     for (int c0 = 0; c0 < NKp; c0 += chunk) {
         const int nc = min(chunk, NKp - c0);
         if (c0) __syncthreads();  // everyone is done with the previous chunk
-        for (int idx = threadIdx.x; idx < nc * KP; idx += 256) {
-            const int t = idx / KP, j = 2 * (idx % KP);
+        // 8 channels (16 bytes) per load, as in win_attn_wmmat; the head's last
+        // chunk past d is read in 4-byte pieces. V^T rows >= d are not written:
+        // they only make output channels >= d, which are never stored.
+        for (int idx = threadIdx.x; idx < nc * KC; idx += 256) {
+            const int t = idx / KC, j = 8 * (idx % KC);
             const int key = c0 + t;
             int y = ky0 + key / ows, x = kx0 + key % ows;
             if constexpr (WIN) {
@@ -2633,15 +2640,27 @@ __device__ void ocab_wmmat(const u16* __restrict__ qkv, long long s0, long long 
                 if (y >= H) y -= H;
                 if (x >= W) x -= W;
             }
-            unsigned int kv = 0, vv = 0;
+            v8s kv = (v8s){0, 0, 0, 0, 0, 0, 0, 0}, vv = kv;
             if (j < d && key < NK && y >= 0 && y < H && x >= 0 && x < W) {
                 const u16* p = qb0 + ((long long)y * W + x) * s2 + j;
-                kv = *(const unsigned int*)(p + s0);
-                vv = *(const unsigned int*)(p + 2 * s0);
+                if (j + 8 <= d) {
+                    kv = *(const v8su*)(p + s0);
+                    vv = *(const v8su*)(p + 2 * s0);
+                } else {
+                    #pragma unroll
+                    for (int e = 0; e < 8; e += 2)
+                        if (j + e < d) {
+                            const unsigned int ku = *(const unsigned int*)(p + s0 + e);
+                            const unsigned int vu = *(const unsigned int*)(p + 2 * s0 + e);
+                            kv[e] = (short)ku; kv[e + 1] = (short)(ku >> 16);
+                            vv[e] = (short)vu; vv[e + 1] = (short)(vu >> 16);
+                        }
+                }
             }
-            *(unsigned int*)(Ks + t * KD + j) = kv;
-            Vt[j * CV + t] = (u16)(vv & 0xFFFFu);
-            Vt[(j + 1) * CV + t] = (u16)(vv >> 16);
+            *(v8s*)(Ks + t * KD + j) = kv;
+            #pragma unroll
+            for (int e = 0; e < 8; e++)
+                if (j + e < d) Vt[(j + e) * CV + t] = (u16)vv[e];
         }
         __syncthreads();
 
@@ -2655,11 +2674,9 @@ __device__ void ocab_wmmat(const u16* __restrict__ qkv, long long s0, long long 
                 va[t] = *(const v8s*)(Vt + (t * 16 + col) * CV + kt * 16 + 8 * half);
             const int k0 = c0 + kt * 16 + 8 * half;
             v4i lk[2] = {{0, 0, 0, 0}, {0, 0, 0, 0}};
-            if constexpr (WIN) {
-                if (labels) {
-                    lk[0] = *(const v4i*)(labels + wimg * NQ + k0);
-                    lk[1] = *(const v4i*)(labels + wimg * NQ + k0 + 4);
-                }
+            if constexpr (LAB) {
+                lk[0] = *(const v4i*)(labels + wimg * NQ + k0);
+                lk[1] = *(const v4i*)(labels + wimg * NQ + k0 + 4);
             }
             #pragma unroll
             for (int r = 0; r < QT; r++) {
@@ -2670,14 +2687,13 @@ __device__ void ocab_wmmat(const u16* __restrict__ qkv, long long s0, long long 
                 float mx = -__builtin_inff();
                 #pragma unroll
                 for (int g = 0; g < 2; g++) {
-                    // NK % 4 == 0, so a group of 4 keys is valid as a whole
-                    const bool in = k0 + 4 * g < NK;
-                    v4f bv = {0, 0, 0, 0};
-                    if (in) bv = *(const v4f*)(bq[r] + k0 + 4 * g);
+                    // NK % 16 == 0 (the caller checks): every key slot is a key,
+                    // so no per-lane bounds test (4 exec-mask branches a step)
+                    const v4f bv = *(const v4f*)(bq[r] + (c0 / 16 + kt) * 256 + 4 * g);
                     #pragma unroll
                     for (int i = 0; i < 4; i++) {
-                        float v = in ? sacc[4 * g + i] * scale + bv[i] : -__builtin_inff();
-                        if (WIN && labels && lk[g][i] != qlab[r]) v -= 100.0f;
+                        float v = sacc[4 * g + i] * scale + bv[i];
+                        if (LAB && lk[g][i] != qlab[r]) v -= 100.0f;
                         sv[4 * g + i] = v;
                         mx = fmaxf(mx, v);
                     }
@@ -2716,14 +2732,29 @@ __device__ void ocab_wmmat(const u16* __restrict__ qkv, long long s0, long long 
             if (x >= W) x -= W;
         }
         const long long ob = (((long long)b * H + y) * W + x) * (long long)(heads * d) + h * d;
+        // 8 values per store (d is even, so 4-byte aligned), as in win_attn_wmmat
         #pragma unroll
-        for (int t = 0; t < KS; t++)
+        for (int t = 0; t < KS; t++) {
+            const int j = t * 16 + 8 * half;
+            v8s w;
             #pragma unroll
-            for (int i = 0; i < 8; i++) {
-                const int j = t * 16 + 8 * half + i;
-                if (j < d) out[ob + j] = BF16 ? f2bf(o[r][t][i] * inv) : f2h(o[r][t][i] * inv);
-            }
+            for (int i = 0; i < 8; i++) w[i] = (short)(BF16 ? f2bf(o[r][t][i] * inv) : f2h(o[r][t][i] * inv));
+            if (j + 8 <= d) *(v8su*)(out + ob + j) = w;
+            else
+                #pragma unroll
+                for (int i = 0; i < 4; i++)
+                    if (j + 2 * i < d)
+                        *(unsigned int*)(out + ob + j + 2 * i) = (unsigned int)(u16)w[2 * i] | ((unsigned int)(u16)w[2 * i + 1] << 16);
+        }
     }
+}
+template <bool BF16, int KD, bool WIN>
+__device__ void ocab_wmmat(const u16* __restrict__ qkv, long long s0, long long s1, long long s2, long long s3,
+                           const float* __restrict__ biasQ, u16* __restrict__ out,
+                           int H, int W, int ws, int ows, int heads, int d, float scale,
+                           int chunk, const int* __restrict__ labels, int sy, int sx) {
+    if (WIN && labels) ocab_wmmat_t<BF16, KD, WIN, true>(qkv, s0, s1, s2, s3, biasQ, out, H, W, ws, ows, heads, d, scale, chunk, labels, sy, sx);
+    else ocab_wmmat_t<BF16, KD, WIN, false>(qkv, s0, s1, s2, s3, biasQ, out, H, W, ws, ows, heads, d, scale, chunk, labels, sy, sx);
 }
 #define OCABT(S, BF, KD) \
     extern "C" __global__ void __launch_bounds__(256) ocab_wmmat_##S##_##KD(const u16* qkv, u16* out, OCAB_ARGS) { ocab_wmmat<BF, KD, false>(qkv, OCAB_PASS, nullptr, 0, 0); } \
@@ -3095,6 +3126,8 @@ __device__ __forceinline__ void store8(u16* y, v8s o, int n, int N) {
 
 // What the LayerNorm reads: x, x + a, or HAT's x + a + (conv + cbias) * ca * scale
 // with conv an fp16 image (B, C, L), cbias its convolution's bias and ca (B, C)
+// PROJ (with RES_ADD / RES_HAB): a = proj(o) is computed here from the attention
+// output o (rows of stride lda) and proj's padded weight Wp / bias bp (see below)
 enum { RES_NONE = 0, RES_ADD = 1, RES_HAB = 2 };
 
 // Block: ROWS token rows, 256 threads = 8 waves.
@@ -3110,14 +3143,15 @@ enum { RES_NONE = 0, RES_ADD = 1, RES_HAB = 2 };
 //    outputs before they are rounded.
 // T32: LayerNorm(x / 32, eps / 32^2) is LayerNorm(x), so the FP32 sum is staged
 // as fp16 scaled by 1/32 (the trunk reaches ~7e5) and only written as float.
-template <bool BF16, bool T32, int KS, int RES, bool IMG, bool GELU, int ROWS>
+template <bool BF16, bool T32, int KS, int RES, bool IMG, bool GELU, int ROWS, bool PROJ>
 __device__ void lng(const void* __restrict__ x, const u16* __restrict__ a, int lda,
                     const u16* __restrict__ conv, const float* __restrict__ cbias,
                     const float* __restrict__ ca, float scale, long long L,
                     void* __restrict__ sum_out, u16* __restrict__ img,
                     const float* __restrict__ gamma, const float* __restrict__ beta, int C, float eps,
                     const u16* __restrict__ Wt, const u16* __restrict__ bias,
-                    u16* __restrict__ Y, long long M, int N, const float* __restrict__ fbias) {
+                    u16* __restrict__ Y, long long M, int N, const float* __restrict__ fbias,
+                    const u16* __restrict__ Wp, const u16* __restrict__ bp) {
     constexpr int KP = KS * 16;
     constexpr int LS = KP + 8;  // LDS row stride (16-byte aligned, staggers banks)
     constexpr float TS = T32 ? 1.0f / 32.0f : 1.0f;
@@ -3130,6 +3164,39 @@ __device__ void lng(const void* __restrict__ x, const u16* __restrict__ a, int l
     // the images need L % ROWS == 0: a block never spans two batch entries
     const long long bat = (RES == RES_HAB || IMG) ? b0 / L : 0;
     const long long p0 = b0 - bat * L;
+
+    // 0. PROJ: the attention output rows go through the tile first, and the
+    // waves keep proj(o) in registers (out tiles wave and wave + 8, all row
+    // tiles): proj's output is never written, and the tile needs no more LDS
+    constexpr int RT = ROWS / 16;
+    v8f pacc[2][RT];
+    if constexpr (PROJ) {
+        for (int idx = threadIdx.x; idx < ROWS * (KP / 4); idx += 256) {
+            const int r = idx / (KP / 4), k = (idx - r * (KP / 4)) * 4;
+            v2u v = (v2u){0u, 0u};
+            if (r < rows && k < C) v = *(const v2u*)(a + (b0 + r) * lda + k);
+            *(v2u*)(tile + r * LS + k) = v;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int u = 0; u < 2; u++) {
+            const int ot = wave + 8 * u;
+            #pragma unroll
+            for (int mt = 0; mt < RT; mt++) pacc[u][mt] = (v8f){0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            if (ot * 16 >= C) continue;
+            v8s wa[KS];
+            const v8s* wp = (const v8s*)(Wp + (long long)(ot * 16 + col) * KP + 8 * half);
+            #pragma unroll
+            for (int t = 0; t < KS; t++) wa[t] = wp[2 * t];
+            #pragma unroll
+            for (int mt = 0; mt < RT; mt++) {
+                const u16* xr = tile + (mt * 16 + col) * LS + 8 * half;
+                #pragma unroll
+                for (int t = 0; t < KS; t++) pacc[u][mt] = mma<BF16>(wa[t], *(const v8s*)(xr + t * 16), pacc[u][mt]);
+            }
+        }
+        __syncthreads();
+    }
 
     // 1. stage
     if constexpr (RES == RES_HAB) {
@@ -3153,7 +3220,7 @@ __device__ void lng(const void* __restrict__ x, const u16* __restrict__ a, int l
         } else {
             float v[4];
             load_trunk4<BF16, T32>(x, gm * C + k, v);
-            if constexpr (RES != RES_NONE) {
+            if constexpr (RES != RES_NONE && !PROJ) {
                 float av[4];
                 load_trunk4<BF16, false>(a, gm * lda + k, av);
                 #pragma unroll
@@ -3171,7 +3238,7 @@ __device__ void lng(const void* __restrict__ x, const u16* __restrict__ a, int l
             #pragma unroll
             for (int j = 0; j < 4; j++) rs[j] = stv<BF16>(v[j] * TS);
             const v2u o = pack4(rs);
-            if constexpr (RES != RES_NONE) {
+            if constexpr (RES != RES_NONE && !PROJ) {
                 if constexpr (T32) *(float4*)((float*)sum_out + gm * C + k) = make_float4(v[0], v[1], v[2], v[3]);
                 else *(v2u*)((u16*)sum_out + gm * C + k) = o;
             }
@@ -3184,6 +3251,33 @@ __device__ void lng(const void* __restrict__ x, const u16* __restrict__ a, int l
         if (k >= C || r >= rows) *(v2u*)(tile + r * LS + k) = (v2u){0u, 0u};
     }
     __syncthreads();
+    if constexpr (PROJ) {
+        // + proj(o) + its bias, rounded to the 16-bit type first as proj's output
+        // was (not for the FP32 trunk: the caller does not use this variant there)
+        #pragma unroll
+        for (int u = 0; u < 2; u++) {
+            const int ch = (wave + 8 * u) * 16 + 8 * half;  // this lane's 8 channels
+            if (ch >= C) continue;
+            const v8f pb = load_bias8<BF16>(bp, ch, C);
+            #pragma unroll
+            for (int mt = 0; mt < RT; mt++) {
+                const int r = mt * 16 + col;
+                if (r >= rows) continue;
+                v8s t8 = *(const v8s*)(tile + r * LS + ch);
+                #pragma unroll
+                for (int i = 0; i < 8; i++)
+                    if (ch + i < C)
+                        t8[i] = (short)stv<BF16>(ldv<BF16>((u16)t8[i]) + ldv<BF16>(stv<BF16>(pacc[u][mt][i] + pb[i])));
+                *(v8s*)(tile + r * LS + ch) = t8;
+            }
+        }
+        __syncthreads();
+        for (int idx = threadIdx.x; idx < rows * q4; idx += 256) {
+            const int r = idx / q4, k = (idx - r * q4) * 4;
+            *(v2u*)((u16*)sum_out + (b0 + r) * C + k) = *(const v2u*)(tile + r * LS + k);
+        }
+        __syncthreads();  // the LayerNorm below rewrites the tile in place
+    }
 
     // 2. LayerNorm in place: ROWS / 16 waves normalize 16 rows each
     for (int lr0 = wave * 16; lr0 < ROWS; lr0 += 128) {
@@ -3241,13 +3335,21 @@ __device__ void lng(const void* __restrict__ x, const u16* __restrict__ a, int l
     __syncthreads();
 
     if constexpr (IMG) {
+        // folded (gamma == nullptr): the image gets LayerNorm's affine here, with
+        // gamma and beta passed as cbias and ca (unused by this variant)
         for (int idx = threadIdx.x; idx < C * (ROWS / 4); idx += 256) {
             const int c = idx / (ROWS / 4), r = (idx - c * (ROWS / 4)) * 4;
             u16 o[4];
-            #pragma unroll
-            for (int j = 0; j < 4; j++) {
-                const u16 h = tile[(r + j) * LS + c];
-                o[j] = BF16 ? f2h(bf2f(h)) : h;
+            if (gamma) {
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    const u16 h = tile[(r + j) * LS + c];
+                    o[j] = BF16 ? f2h(bf2f(h)) : h;
+                }
+            } else {
+                const float g = cbias[c], be = ca[c];
+                #pragma unroll
+                for (int j = 0; j < 4; j++) o[j] = f2h(ldv<BF16>(tile[(r + j) * LS + c]) * g + be);
             }
             *(v2u*)(img + (bat * C + c) * L + p0 + r) = pack4(o);
         }
@@ -3289,17 +3391,19 @@ __device__ void lng(const void* __restrict__ x, const u16* __restrict__ a, int l
 // fewer resident blocks overlap less, 20-30% slower); one output tile per wave
 // step (2 or 4: more registers, slower)
 #define LNG_ROWS 64
-#define LNG(NAME, BF, T32, RES, IMG, GELU) extern "C" __global__ void __launch_bounds__(256) lng_##NAME( \
+#define LNG(NAME, BF, T32, RES, IMG, GELU, PROJ) extern "C" __global__ void __launch_bounds__(256) lng_##NAME( \
     const void* x, const u16* a, int lda, const u16* conv, const float* cbias, const float* ca, float scale, long long L, \
     void* sum_out, u16* img, const float* gamma, const float* beta, int C, float eps, \
-    const u16* W, const u16* bias, u16* Y, long long M, int N, const float* fbias) \
-    { lng<BF, T32, 12, RES, IMG, GELU, LNG_ROWS>(x, a, lda, conv, cbias, ca, scale, L, sum_out, img, gamma, beta, C, eps, W, bias, Y, M, N, fbias); }
+    const u16* W, const u16* bias, u16* Y, long long M, int N, const float* fbias, const u16* Wp, const u16* bp) \
+    { lng<BF, T32, 12, RES, IMG, GELU, LNG_ROWS, PROJ>(x, a, lda, conv, cbias, ca, scale, L, sum_out, img, gamma, beta, C, eps, W, bias, Y, M, N, fbias, Wp, bp); }
 #define LNG_SET(S, BF, T32) \
-    LNG(S##_ln, BF, T32, RES_NONE, false, false) \
-    LNG(S##_lnimg, BF, T32, RES_NONE, true, false) \
-    LNG(S##_lnres, BF, T32, RES_ADD, false, false) \
-    LNG(S##_lnres_gelu, BF, T32, RES_ADD, false, true) \
-    LNG(S##_hab_gelu, BF, T32, RES_HAB, false, true)
+    LNG(S##_ln, BF, T32, RES_NONE, false, false, false) \
+    LNG(S##_lnimg, BF, T32, RES_NONE, true, false, false) \
+    LNG(S##_lnres, BF, T32, RES_ADD, false, false, false) \
+    LNG(S##_lnres_gelu, BF, T32, RES_ADD, false, true, false) \
+    LNG(S##_lnresp_gelu, BF, T32, RES_ADD, false, true, true) \
+    LNG(S##_hab_gelu, BF, T32, RES_HAB, false, true, false) \
+    LNG(S##_habp_gelu, BF, T32, RES_HAB, false, true, true)
 LNG_SET(f16, false, false)
 LNG_SET(bf16, true, false)
 LNG_SET(f32, false, true)
@@ -3543,6 +3647,121 @@ extern "C" __global__ void cab_bias_gelu(_Float16* y, const float* bias, int C, 
     }
 }
 
+// cab_bias_gelu that also sums what the next 3x3 convolution (zero padded) needs
+// for the average of its output: per plane (b, c) and block of `chunk` values the
+// sums of everything, of the first and last row and of the first and last
+// column (5 floats in psum[plane][block]), and the 4 corner values (corner[plane]).
+// Grid (blocks per plane, B * C); W % 4 == 0, chunk % 4 == 0.
+extern "C" __global__ void __launch_bounds__(256) cab_bias_gelu_s(_Float16* y, const float* bias, int C, int H, int W,
+                                                                   int chunk, float* psum, float* corner) {
+    typedef _Float16 v4h __attribute__((ext_vector_type(4)));
+    __shared__ float red[8][5];
+    const long long L = (long long)H * W;
+    const int plane = blockIdx.y;
+    const float b = bias[plane % C];
+    _Float16* yp = y + (long long)plane * L;
+    const long long p0 = (long long)blockIdx.x * chunk;
+    const long long p1 = min(p0 + chunk, L);
+    float t = 0.0f, r0 = 0.0f, rl = 0.0f, c0 = 0.0f, cl = 0.0f;
+    const long long last = L - W;
+    for (long long i = p0 + threadIdx.x * 4; i < p1; i += 1024) {
+        v4h v = *(const v4h*)(yp + i);
+        float f[4];
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            v[j] = (_Float16)cab_gelu((float)v[j] + b);
+            f[j] = (float)v[j];
+        }
+        *(v4h*)(yp + i) = v;
+        const float s4 = f[0] + f[1] + f[2] + f[3];
+        t += s4;
+        if (i < W) r0 += s4;
+        if (i >= last) rl += s4;
+        const int x = (int)(i % W);  // 4 | W: the 4 values are in one row
+        if (x == 0) {
+            c0 += f[0];
+            if (i == 0) corner[plane * 4 + 0] = f[0];
+            if (i == last) corner[plane * 4 + 2] = f[0];
+        }
+        if (x == W - 4) {
+            cl += f[3];
+            if (i + 3 == W - 1) corner[plane * 4 + 1] = f[3];
+            if (i + 3 == L - 1) corner[plane * 4 + 3] = f[3];
+        }
+    }
+    float a[5] = {t, r0, rl, c0, cl};
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    #pragma unroll
+    for (int k = 0; k < 5; k++) {
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) a[k] += __shfl_xor(a[k], o, 32);
+        if (lane == 0) red[wave][k] = a[k];
+    }
+    __syncthreads();
+    if (threadIdx.x < 5) {
+        float s = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; w++) s += red[w][threadIdx.x];
+        psum[((long long)plane * gridDim.x + blockIdx.x) * 5 + threadIdx.x] = s;
+    }
+}
+
+// cab_attention with m computed from cab_bias_gelu_s's sums of the convolution's
+// input (Ci channels, nb blocks per plane) and its weight Wc (C, Ci * 9): the
+// average of a zero padded 3x3 convolution is sum_{c,ky,kx} Wc * S(c, ky, kx) / L,
+// S the sum of the input over the rows and columns that tap reaches (everything
+// minus the one row / column it misses, plus their corner).
+extern "C" __global__ void cab_attention_s(const float* psum, const float* corner, int nb, int Ci,
+                                           const float* Wc, float inv_l, float* ca,
+                                           const float* W1, const float* b1,
+                                           const float* W2, const float* b2, int C, int R) {
+    __shared__ float S[64 * 9];
+    __shared__ float m[256];
+    __shared__ float hid[64];
+    const int b = blockIdx.x, lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    for (int c = threadIdx.x; c < Ci; c += 256) {
+        const long long pl = (long long)b * Ci + c;
+        float a[5] = {0, 0, 0, 0, 0};
+        for (int k = 0; k < nb; k++)
+            #pragma unroll
+            for (int j = 0; j < 5; j++) a[j] += psum[(pl * nb + k) * 5 + j];
+        const float* cr = corner + pl * 4;  // (0,0) (0,W-1) (H-1,0) (H-1,W-1)
+        // ky = 0 misses the last row, ky = 2 the first; kx likewise for columns
+        const float rx[3] = {a[2], 0.0f, a[1]}, cx[3] = {a[4], 0.0f, a[3]};
+        #pragma unroll
+        for (int ky = 0; ky < 3; ky++)
+            #pragma unroll
+            for (int kx = 0; kx < 3; kx++) {
+                float v = a[0] - rx[ky] - cx[kx];
+                if (ky != 1 && kx != 1) v += cr[(ky == 0 ? 2 : 0) + (kx == 0 ? 1 : 0)];
+                S[c * 9 + ky * 3 + kx] = v;
+            }
+    }
+    __syncthreads();
+    const int K9 = Ci * 9;
+    for (int o = wave; o < C; o += 8) {
+        float s = 0.0f;
+        for (int k = lane; k < K9; k += 32) s += Wc[(long long)o * K9 + k] * S[k];
+        #pragma unroll
+        for (int q = 16; q > 0; q >>= 1) s += __shfl_xor(s, q, 32);
+        if (lane == 0) m[o] = s * inv_l;
+    }
+    __syncthreads();
+    for (int r = wave; r < R; r += 8) {
+        float s = 0.0f;
+        for (int c = lane; c < C; c += 32) s += W1[r * C + c] * m[c];
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) s += __shfl_xor(s, o, 32);
+        if (lane == 0) hid[r] = fmaxf(s + b1[r], 0.0f);
+    }
+    __syncthreads();
+    for (int c = threadIdx.x; c < C; c += 256) {
+        float s = b2[c];
+        for (int r = 0; r < R; r++) s += W2[c * R + r] * hid[r];
+        ca[b * C + c] = 1.0f / (1.0f + __expf(-s));
+    }
+}
+
 // The channel attention on the average m (B, C) of the biasless convolution:
 // ca = sigmoid(W2 relu(W1 m + b1) + b2), W1 (R, C), W2 (C, R), R <= 64; the
 // convolution's bias is folded into b1. One block per batch entry.
@@ -3575,7 +3794,11 @@ _PROGRAMS: dict[str, tuple[str, list[str], list[str]]] = {
         + [f"img2tok_add{v}_{r}_{i}_{o}" for v in ("", "4") for r, i, o in _LAYOUT_I2T],
         [],
     ),
-    "cab": (_CAB_SRC, ["cab_bias_gelu", "cab_attention"], []),
+    "cab": (
+        _CAB_SRC,
+        ["cab_bias_gelu", "cab_attention", "cab_bias_gelu_s", "cab_attention_s"],
+        [],
+    ),
     "win_attn": (
         _ATTN_SRC,
         [f"win_attn_{s}_{dm}" for s in _DTYPE_SUFFIX.values() for dm in (32, 64)],
@@ -3604,7 +3827,15 @@ _PROGRAMS: dict[str, tuple[str, list[str], list[str]]] = {
         [
             f"lng_{s}_{v}"
             for s in ("f16", "bf16", "f32")
-            for v in ("ln", "lnimg", "lnres", "lnres_gelu", "hab_gelu")
+            for v in (
+                "ln",
+                "lnimg",
+                "lnres",
+                "lnres_gelu",
+                "lnresp_gelu",
+                "hab_gelu",
+                "habp_gelu",
+            )
         ]
         + [f"lin_add_{s}_{k}" for s in ("f16", "bf16", "f32") for k in (192, 384)]
         + ["mix_lin_f16", "mix_lin_bf16", "mix_linv_f16", "mix_linv_bf16"],
@@ -4017,6 +4248,23 @@ def _bias_query_major(bias_t: torch.Tensor) -> torch.Tensor:
     return hit[1]
 
 
+def _bias_fragments(bias_t: torch.Tensor) -> torch.Tensor:
+    """
+    (heads, key, query) -> ocab_wmmat's (heads, query tile, key tile, lane, 8)
+    float32: lane l, value i is query 16 * qt + l % 16, key 16 * kt + 8 * (l // 16)
+    + i. Needs key and query counts % 16 == 0; cached on the tensor.
+    """
+    version = version_of(bias_t)
+    hit = bias_t.__dict__.get("_spandrel_fragments")
+    if hit is None or hit[0] != version:
+        h, nk, nq = bias_t.shape
+        f = bias_t.float().view(h, nk // 16, 2, 8, nq // 16, 16)  # h kt half i qt col
+        f = f.permute(0, 4, 1, 2, 5, 3).contiguous()  # h qt kt half col i
+        hit = (version, f)
+        bias_t.__dict__["_spandrel_fragments"] = hit
+    return hit[1]
+
+
 def _wmma_kd(qkv: torch.Tensor, d: int) -> int:
     """The head dim padded for WMMA (16/32/64), or 0 if WMMA does not apply."""
     if _wmma_failed or os.environ.get("SPANDREL_HIP_WMMA", "").strip() == "0":
@@ -4106,16 +4354,16 @@ def ocab_attention(
     out = torch.empty((B, H, W, C), device=qkv.device, dtype=qkv.dtype)
     hip = _get_hip()
     s0, s1, s2, s3 = qkv.stride()
-    # channels read as 32-bit pairs, keys as groups of 4
+    # channels read as 32-bit pairs, whole key tiles of 16
     transposed = (
         _ocab_t
         and s3 == 1
         and not (d | s0 | s1 | s2) & 1
-        and ows * ows % 4 == 0
+        and ows * ows % 16 == 0
         and qkv.data_ptr() % 4 == 0
     )
     if transposed:
-        bias_t = _bias_query_major(bias_t)
+        bias_t = _bias_fragments(bias_t)
         chunk = _OCABT_CHUNK
     try:
         fn = hip.get(
@@ -4200,7 +4448,7 @@ def _square_window_attention(  # noqa: ANN202
     kd = _wmma_kd(qkv, d)
     n = ws * ws
     chunk = min(_WIN_CHUNK, n)
-    bias_q = _bias_query_major(bias_t)
+    bias_q = _bias_fragments(bias_t)
     hip = _get_hip()
     hip.launch(
         hip.get(
@@ -5195,6 +5443,9 @@ def _wmma_weights_ln(
     return cached[1], cached[2]
 
 
+_ln_fold_img = True  # for comparisons
+
+
 def ln_linear(
     x: torch.Tensor,
     lin: torch.nn.Linear,
@@ -5206,6 +5457,7 @@ def ln_linear(
     gelu: bool = False,
     pad_out: bool = False,
     image: tuple[int, int] | None = None,
+    proj: torch.nn.Linear | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor]:
     """
     lin(LayerNorm(x)) in one kernel (see can_ln_linear); the normalized rows are
@@ -5221,6 +5473,8 @@ def ln_linear(
     padded_width(N) wide, the rest zero. image = (H, W), without residual:
     returns the normalized rows as an fp16 (B, C, H, W) image instead of the sum.
     conv and image need H * W % 64 == 0 .
+    proj (with gelu, 16-bit x): residual is the input of proj, x + proj(residual)
+    is used instead of x + residual; proj's output is never written.
     """
     C = x.shape[-1]  # noqa: N806
     M = x.numel() // C  # noqa: N806
@@ -5252,6 +5506,18 @@ def ln_linear(
             ):
                 raise ValueError("unsupported conv")
             variant = "hab"
+        if proj is not None:
+            if (
+                x.dtype not in (torch.float16, torch.bfloat16)
+                or proj.weight.dtype != x.dtype
+                or tuple(proj.weight.shape) != (C, C)
+                or C % 4
+                or lda != C
+                or not gelu
+            ):
+                raise ValueError("unsupported proj")
+            wpp, bpp = _wmma_weights(proj, 192)
+            variant += "p"
         if gelu:
             variant += "_gelu"
     elif image is not None:
@@ -5265,9 +5531,12 @@ def ln_linear(
     if (conv is not None or image is not None) and tokens % _LNG_ROWS:
         raise ValueError("unsupported image size")
     fb = None
-    if variant != "lnimg" and os.environ.get("SPANDREL_LN_FOLD", "").strip() != "0":
-        # the image variant writes the normalized rows themselves
+    if os.environ.get("SPANDREL_LN_FOLD", "").strip() != "0" and (
+        _ln_fold_img or variant != "lnimg"
+    ):
         wp, fb = _wmma_weights_ln(lin, gamma, beta, 192)
+        if variant == "lnimg":  # the kernel applies them to the image only
+            cb, ca = gamma.float().contiguous(), beta.float().contiguous()
         gamma = beta = bp = None
     hip = _get_hip()
     hip.launch(
@@ -5299,6 +5568,8 @@ def ln_linear(
             ctypes.c_int64(M),
             ctypes.c_int(n_full),
             ctypes.c_void_p(fb.data_ptr() if fb is not None else 0),
+            ctypes.c_void_p(wpp.data_ptr() if proj is not None else 0),
+            ctypes.c_void_p(bpp.data_ptr() if proj is not None and bpp is not None else 0),
         ],
         _stream(x),
     )
@@ -5495,6 +5766,87 @@ def cab_attention(
             ctypes.c_int(w1.shape[0]),
         ],
         _stream(m),
+    )
+    return ca
+
+
+_CAB_CHUNK = 8192  # values per block and plane in cab_bias_gelu_s
+
+
+def cab_gelu_sums(
+    y: torch.Tensor, bias: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """
+    cab_bias_gelu that also returns what cab_attention_sums needs for the average
+    of a zero padded 3x3 convolution of y: block sums (B * C, nb, 5) float32, the
+    corners (B * C, 4) and nb. Needs W % 4 == 0 and C <= 64.
+    """
+    B, C, H, W = y.shape  # noqa: N806
+    if y.dtype != torch.float16 or W % 4 or C > 64 or not y.is_contiguous():
+        raise ValueError("unsupported image")
+    L = H * W  # noqa: N806
+    nb = (L + _CAB_CHUNK - 1) // _CAB_CHUNK
+    chunk = (L + nb - 1) // nb + 3 & ~3
+    psum = torch.empty((B * C, nb, 5), device=y.device, dtype=torch.float32)
+    corner = torch.empty((B * C, 4), device=y.device, dtype=torch.float32)
+    hip = _get_hip()
+    hip.launch(
+        hip.get(y.device.index or 0, "cab", "cab_bias_gelu_s"),
+        (nb, B * C, 1),
+        (256, 1, 1),
+        [
+            ctypes.c_void_p(y.data_ptr()),
+            ctypes.c_void_p(bias.data_ptr()),
+            ctypes.c_int(C),
+            ctypes.c_int(H),
+            ctypes.c_int(W),
+            ctypes.c_int(chunk),
+            ctypes.c_void_p(psum.data_ptr()),
+            ctypes.c_void_p(corner.data_ptr()),
+        ],
+        _stream(y),
+    )
+    return psum, corner, nb
+
+
+def cab_attention_sums(
+    sums: tuple[torch.Tensor, torch.Tensor, int],
+    wc: torch.Tensor,
+    L: int,  # noqa: N803
+    w1: torch.Tensor,
+    b1: torch.Tensor,
+    w2: torch.Tensor,
+    b2: torch.Tensor,
+) -> torch.Tensor:
+    """
+    cab_attention of the average of conv3x3(y) (zero padded, no bias) from
+    cab_gelu_sums(y): wc (C, Ci * 9) float32 is that convolution's weight.
+    """
+    psum, corner, nb = sums
+    C = wc.shape[0]  # noqa: N806
+    ci = wc.shape[1] // 9
+    B = psum.shape[0] // ci  # noqa: N806
+    if w1.shape[0] > 64 or C > 256 or ci > 64:
+        raise ValueError("unsupported sizes")
+    ca = torch.empty((B, C), device=wc.device, dtype=torch.float32)
+    hip = _get_hip()
+    hip.launch(
+        hip.get(wc.device.index or 0, "cab", "cab_attention_s"),
+        (B, 1, 1),
+        (256, 1, 1),
+        [
+            ctypes.c_void_p(psum.data_ptr()),
+            ctypes.c_void_p(corner.data_ptr()),
+            ctypes.c_int(nb),
+            ctypes.c_int(ci),
+            ctypes.c_void_p(wc.data_ptr()),
+            ctypes.c_float(1.0 / L),
+            ctypes.c_void_p(ca.data_ptr()),
+            *(ctypes.c_void_p(t.data_ptr()) for t in (w1, b1, w2, b2)),
+            ctypes.c_int(C),
+            ctypes.c_int(w1.shape[0]),
+        ],
+        _stream(wc),
     )
     return ca
 

@@ -92,6 +92,8 @@ def _shift_labels(H: int, W: int, ws: int, shift: int, device: torch.device):  #
 
 
 _cab_fp16 = os.environ.get("SPANDREL_BF16_CONV_FP16", "").strip() != "0"
+_cab_sums = os.environ.get("SPANDREL_CAB_SUMS", "").strip() != "0"
+_proj_in_ln = os.environ.get("SPANDREL_PROJ_IN_LN", "").strip() != "0"
 
 
 def _conv_params(conv: nn.Conv2d, dtype: torch.dtype):  # noqa: ANN202
@@ -146,12 +148,23 @@ def _cab_fused(cab: nn.Module, img: torch.Tensor):  # noqa: ANN202
             bias(att[1]) + w1 @ b2,  # the average of the biasless output + b2
             att[3].weight.detach().float().flatten(1).contiguous(),
             bias(att[3]),
+            cab[2].weight.detach().float().flatten(1).contiguous(),
         )
 
     convs = (cab[0], cab[2], att[1], att[3])
     tensors = [t for m in convs for t in (m.weight, m.bias) if t is not None]
-    wc0, bc0, wc2, bc2, w1, b1, w2, b2 = _cached(cab, "_spandrel_cab", tensors, build)
+    wc0, bc0, wc2, bc2, w1, b1, w2, b2, wf2 = _cached(
+        cab, "_spandrel_cab", tensors, build
+    )
     y = F.conv2d(img, wc0, None, padding=1).contiguous()
+    h, w = y.shape[2:]
+    if _cab_sums and w % 4 == 0 and y.shape[1] <= 64:
+        # the GELU pass also sums what the average of the second conv needs, so
+        # that average costs no pass over its output (tile 512: ~10 ms of HAT-L)
+        sums = kernels.cab_gelu_sums(y, bc0)
+        conv = F.conv2d(y, wc2, None, padding=1)
+        ca = kernels.cab_attention_sums(sums, wf2, h * w, w1, b1, w2, b2)
+        return conv, bc2, ca
     kernels.cab_bias_gelu(y, bc0)
     conv = F.conv2d(y, wc2, None, padding=1)
     m = conv.mean((2, 3), dtype=torch.float32)
@@ -257,7 +270,16 @@ def _hab_fused(module: nn.Module, x, h: int, w: int, rpi_sa):  # noqa: ANN001
         shift=(shift, shift),
     )
     del qkv
-    a = kernels.padded_linear(attn.proj, a.view(b, n, c), pad_out=True)
+    # proj inside the LayerNorm kernel (16-bit trunk): its output never reaches
+    # memory; the FP32 trunk of an FP16 model keeps the separate GEMM
+    in_kernel = (
+        _proj_in_ln
+        and x.dtype == attn.proj.weight.dtype
+        and type(attn.proj) is nn.Linear
+    )
+    a = a.view(b, n, c)
+    if not in_kernel:
+        a = kernels.padded_linear(attn.proj, a, pad_out=True)
     g2, b2 = _ln_params(module.norm2)
     s, y = kernels.ln_linear(
         x,
@@ -269,6 +291,7 @@ def _hab_fused(module: nn.Module, x, h: int, w: int, rpi_sa):  # noqa: ANN001
         conv=(conv, cb, ca, float(module.conv_scale)),
         gelu=True,
         pad_out=True,
+        proj=attn.proj if in_kernel else None,
     )
     del a, conv
     return _fc2_add(mlp, y, s)
@@ -450,7 +473,14 @@ def ocab_forward(module: nn.Module, x, x_size, rpi):  # noqa: ANN001
         )
         g2, b2 = _ln_params(module.norm2)
         if fused:
-            a = kernels.padded_linear(module.proj, out.view(b, n, c), pad_out=True)
+            in_kernel = (
+                _proj_in_ln
+                and x.dtype == module.proj.weight.dtype
+                and type(module.proj) is nn.Linear
+            )
+            a = out.view(b, n, c)
+            if not in_kernel:
+                a = kernels.padded_linear(module.proj, a, pad_out=True)
             s, y = kernels.ln_linear(
                 x,
                 module.mlp.fc1,
@@ -460,6 +490,7 @@ def ocab_forward(module: nn.Module, x, x_size, rpi):  # noqa: ANN001
                 residual=a,
                 gelu=True,
                 pad_out=True,
+                proj=module.proj if in_kernel else None,
             )
             return _fc2_add(module.mlp, y, s)
         # the original adds proj + shortcut; addition is commutative
